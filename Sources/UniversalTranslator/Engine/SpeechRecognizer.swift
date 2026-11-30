@@ -41,7 +41,6 @@ protocol SpeechRecognizer: AnyObject {
 }
 
 enum EngineError: LocalizedError {
-    case speechUnavailable
     case unsupportedLocale(String)
     case noAudioFormat
     case microphoneDenied
@@ -50,7 +49,8 @@ enum EngineError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .speechUnavailable: return "On-device speech recognition isn't available on this \(Platform.deviceName)."
+        case .unsupportedLocale(let id) where Locale.Language(identifier: id).languageCode?.identifier == "hr":
+            return "To listen in Croatian on this device, choose NVIDIA Nemotron and download its multilingual speech model in Settings."
         case .unsupportedLocale(let id): return "On-device speech recognition doesn't support \(id)."
         case .noAudioFormat: return "The speech model couldn't agree on an audio format."
         case .microphoneDenied:
@@ -75,7 +75,7 @@ enum EngineError: LocalizedError {
 /// turn ends, a second of silence is fed right away: the analyzer processes its pending audio immediately and
 /// finalizes the way it does at any natural pause. Result times are mapped back to the real audio timeline.
 ///
-/// iPhones and iPads without `SpeechTranscriber` use `DictationTranscriber`, the model behind keyboard dictation.
+/// Locales without a `SpeechTranscriber` model can use the on-device keyboard dictation model.
 @available(macOS 26, *)
 @MainActor
 final class AppleRecognizer: SpeechRecognizer {
@@ -95,28 +95,41 @@ final class AppleRecognizer: SpeechRecognizer {
     nonisolated static let flushSilence = 1.0
 
     /// Whether this device only has the dictation model.
-    static var usesDictation: Bool { !Platform.isMac && !SpeechTranscriber.isAvailable }
+    static var usesDictation: Bool { !SpeechTranscriber.isAvailable }
 
     static var supportedLocales: [Locale] {
-        get async { usesDictation ? await DictationTranscriber.supportedLocales : await SpeechTranscriber.supportedLocales }
+        get async {
+            if usesDictation { return await DictationTranscriber.supportedLocales }
+            var locales = await SpeechTranscriber.supportedLocales
+            if !locales.contains(where: { $0.language.languageCode?.identifier == "hr" }),
+               let croatian = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: "hr-HR")) {
+                locales.append(croatian)
+            }
+            return locales
+        }
     }
 
     static var installedLocales: [Locale] {
-        get async { usesDictation ? await DictationTranscriber.installedLocales : await SpeechTranscriber.installedLocales }
+        get async {
+            if usesDictation { return await DictationTranscriber.installedLocales }
+            var locales = await SpeechTranscriber.installedLocales
+            if await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "hr-HR")) == nil {
+                locales += await DictationTranscriber.installedLocales.filter { $0.language.languageCode?.identifier == "hr" }
+            }
+            return locales
+        }
     }
 
     func prepare(locale identifier: String, contextualStrings: [String], status: @escaping (String) -> Void) async throws {
-        guard SpeechTranscriber.isAvailable || Self.usesDictation else { throw EngineError.speechUnavailable }
         status("Loading speech model…")
         let module: any SpeechModule
         let locale: Locale
-        if Self.usesDictation {
-            guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) else {
-                throw EngineError.unsupportedLocale(identifier)
-            }
-            let transcriber = DictationTranscriber(locale: supported, contentHints: [], transcriptionOptions: [.punctuation],
-                                                   reportingOptions: [.volatileResults, .frequentFinalization],
-                                                   attributeOptions: [.audioTimeRange])
+        let requested = Locale(identifier: identifier)
+        let primary = Self.usesDictation ? nil : await SpeechTranscriber.supportedLocale(equivalentTo: requested)
+        if let supported = primary {
+            let transcriber = SpeechTranscriber(locale: supported, transcriptionOptions: [],
+                                                reportingOptions: [.volatileResults, .fastResults],
+                                                attributeOptions: [.audioTimeRange])
             resultsTask = Task { [weak self] in
                 do {
                     for try await r in transcriber.results { self?.handle(r.text, range: r.range, isFinal: r.isFinal) }
@@ -126,12 +139,12 @@ final class AppleRecognizer: SpeechRecognizer {
             }
             (module, locale) = (transcriber, supported)
         } else {
-            guard let supported = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) else {
+            guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: requested) else {
                 throw EngineError.unsupportedLocale(identifier)
             }
-            let transcriber = SpeechTranscriber(locale: supported, transcriptionOptions: [],
-                                                reportingOptions: [.volatileResults, .fastResults],
-                                                attributeOptions: [.audioTimeRange])
+            let transcriber = DictationTranscriber(locale: supported, contentHints: [], transcriptionOptions: [.punctuation],
+                                                   reportingOptions: [.volatileResults, .frequentFinalization],
+                                                   attributeOptions: [.audioTimeRange])
             resultsTask = Task { [weak self] in
                 do {
                     for try await r in transcriber.results { self?.handle(r.text, range: r.range, isFinal: r.isFinal) }
@@ -245,8 +258,7 @@ final class AppleRecognizer: SpeechRecognizer {
     private func finite(_ value: Double) -> Double? { value.isFinite ? value : nil }
 
     private func ensureAssets(for module: any SpeechModule, locale: Locale, status: @escaping (String) -> Void) async throws {
-        let installed = await Self.installedLocales
-        if !installed.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
+        if await AssetInventory.status(forModules: [module]) != .installed {
             do {
                 try await AssetInventory.reserve(locale: locale)
             } catch {

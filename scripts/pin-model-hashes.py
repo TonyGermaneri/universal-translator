@@ -2,7 +2,7 @@
 """Pins the SHA-256 of every downloadable model file, so downloads and manual imports can be verified.
 
 Reads each `LocalModel(...)` in Sources/UniversalTranslator/Translation/LocalModels.swift (id, repository, revision,
-remoteFolder, and `files` when it's a literal list), asks the Hugging Face API for the files at that revision (LFS
+remoteFolder, remoteFolders, and `files` when it's a literal list), asks the Hugging Face API for the files at that revision (LFS
 files come with their SHA-256; small files are fetched and hashed), and writes
 Sources/UniversalTranslator/Translation/ModelHashes.swift. Rerun it whenever a model's revision changes.
 
@@ -31,9 +31,16 @@ def models():
     for block in re.findall(r"LocalModel\((.*?)\n    \)", source, re.S):
         field = lambda name: (re.search(name + r':\s*"([^"]*)"', block) or [None, None])[1]
         files = re.search(r'files:\s*\[([^\]]*)\]', block)
-        listed = re.findall(r'"([^"]+)"', files.group(1)) if files else None
+        published = None
+        if files:
+            aliases = re.search(r'remoteFolders:\s*\[([^\]]*)\]', block)
+            folders = re.findall(r'"([^"]+)":\s*"([^"]+)"', aliases.group(1)) if aliases else []
+            published = {}
+            for local in re.findall(r'"([^"]+)"', files.group(1)):
+                remote = next((dest + local[len(src):] for src, dest in folders if local.startswith(src + "/")), local)
+                published[remote] = local
         yield {"id": field("id"), "repo": field("repository"), "revision": field("revision") or "main",
-               "folder": field("remoteFolder") or "", "files": listed}
+               "folder": field("remoteFolder") or "", "files": published}
 
 
 def main():
@@ -51,11 +58,16 @@ def main():
             path = entry["path"][len(prefix):]
             if m["files"] is not None and path not in m["files"]:
                 continue
+            local = m["files"][path] if m["files"] is not None else path
             if entry.get("lfs"):
-                hashes[path] = entry["lfs"]["oid"]
+                hashes[local] = entry["lfs"]["oid"]
             else:
                 data = fetch(f"https://huggingface.co/{m['repo']}/resolve/{m['revision']}/{prefix}{path}")
-                hashes[path] = hashlib.sha256(data).hexdigest()
+                hashes[local] = hashlib.sha256(data).hexdigest()
+        if m["files"] is not None:
+            missing = set(m["files"].values()) - hashes.keys()
+            if missing:
+                sys.exit(f"{m['id']}: missing published files for {', '.join(sorted(missing))}")
         pinned[m["id"]] = dict(sorted(hashes.items()))
         print(f"{m['id']}: {len(hashes)} files")
 

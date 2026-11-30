@@ -1,11 +1,9 @@
 import ServiceManagement
-import Speech
 import SwiftUI
-import Translation
 import TranslatorCore
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case general, timing, translation, appearance, layout, shortcuts, about
+    case general, timing, translation, speech, appearance, layout, shortcuts, about
 
     var id: String { rawValue }
     var title: String {
@@ -13,6 +11,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "General"
         case .timing: return "Timing"
         case .translation: return "Translation"
+        case .speech: return "Speech"
         case .appearance: return "Overlay Appearance"
         case .layout: return "Overlay Layout & Behavior"
         case .shortcuts: return "Shortcuts"
@@ -24,6 +23,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .general: return "gearshape"
         case .timing: return "text.word.spacing"
         case .translation: return "translate"
+        case .speech: return "speaker.wave.2"
         case .appearance: return "textformat.size"
         case .layout: return "rectangle.inset.bottomleft.filled"
         case .shortcuts: return "command"
@@ -50,6 +50,7 @@ struct SettingsView: View {
                 case .general: GeneralSettings(store: app.settings, captions: app.captions)
                 case .timing: TimingSettingsView(store: app.settings)
                 case .translation: TranslationSettingsView(store: app.settings)
+                case .speech: SpeechSettingsView(store: app.settings, speech: app.controller.speech)
                 case .appearance: AppearanceSettings(store: app.settings, app: app)
                 case .layout: LayoutSettings(store: app.settings, app: app)
                 case .shortcuts: ShortcutSettings(store: app.settings)
@@ -83,6 +84,7 @@ struct ListenButton: View {
                 .font(.caption)
                 .foregroundStyle(isError ? .red : .secondary)
                 .lineLimit(3)
+            NemotronPreparationView()
         }
     }
 
@@ -107,9 +109,6 @@ struct ListenButton: View {
 struct GeneralSettings: View {
     @Bindable var store: SettingsStore
     let captions: CaptionStore
-    @State private var speechLocales: [Locale] = []
-    @State private var installedSpeech: Set<String> = []
-    @State private var targets: [Locale.Language] = []
     @State private var devices: [AudioInputDevice] = []
     @State private var apps: [AudioApp] = []
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -136,29 +135,7 @@ struct GeneralSettings: View {
                 }
             }
 
-            Section("Languages") {
-                Picker("I speak", selection: $store.settings.sourceLocale) {
-                    if !speechLocales.contains(where: { $0.identifier(.bcp47) == store.settings.sourceLocale }) {
-                        Text(displayName(store.settings.sourceLocale)).tag(store.settings.sourceLocale)
-                    }
-                    ForEach(speechLocales, id: \.self) { locale in
-                        let id = locale.identifier(.bcp47)
-                        Text(displayName(id) + (installedSpeech.contains(id) || !Platform.hasAppleModels ? "" : "  (downloads on first use)")).tag(id)
-                    }
-                }
-                Picker("Translate to", selection: $store.settings.targetLanguage) {
-                    if !targets.contains(where: { $0.minimalIdentifier == store.settings.targetLanguage }) {
-                        Text(LanguageNames.name(store.settings.targetLanguage)).tag(store.settings.targetLanguage)
-                    }
-                    ForEach(targets, id: \.minimalIdentifier) { lang in
-                        Text(LanguageNames.name(lang.minimalIdentifier)).tag(lang.minimalIdentifier)
-                    }
-                }
-                ReadingAidPickers(store: store)
-                if !ReadingAidPickers.languages(store.settings).isEmpty {
-                    Note(ReadingAidPickers.note)
-                }
-            }
+            LanguagePickers(store: store)
 
             Section("Speech recognition") {
                 Picker("Recognizer", selection: $store.settings.recognizer) {
@@ -170,10 +147,11 @@ struct GeneralSettings: View {
                 case .nemotron:
                     let model = LocalModel.nemotron(for: store.settings.sourceLocale)
                     ModelRow(model: model, store: LocalModelStore.shared)
+                    if !LocalModelStore.shared.nemotron.state.isLoading {
+                        NemotronPreparationView(showsResult: true)
+                    }
                     if LocalModelStore.shared.state(model) != .ready {
-                        Label(Platform.hasAppleModels ? "Apple Speech is used until the model is downloaded."
-                                                      : "Download the model to start listening.",
-                              systemImage: "arrow.down.circle")
+                        Label(LanguageCatalog.shared.fallbackNote(for: store.settings.sourceLocale), systemImage: "arrow.down.circle")
                             .foregroundStyle(.orange)
                     }
                     Note("NVIDIA's streaming speech model on the Neural Engine. Words arrive every 0.56 s and are never revised, so captions start sooner and change less, and it was the most accurate in our tests.")
@@ -257,24 +235,7 @@ struct GeneralSettings: View {
         .task {
             devices = AudioDevices.inputDevices()
             apps = AudioProcesses.apps()
-            let locales: [Locale]
-            if #available(macOS 26, *) {
-                locales = await SpeechTranscriber.supportedLocales
-                installedSpeech = Set(await SpeechTranscriber.installedLocales.map { $0.identifier(.bcp47) })
-            } else {
-                // Nemotron's languages: it's the only recognizer before macOS 26.
-                locales = NemotronRecognizer.supportedLocales.map(Locale.init(identifier:))
-            }
-            speechLocales = locales.sorted { displayName($0.identifier(.bcp47)) < displayName($1.identifier(.bcp47)) }
-            var seen = Set<String>()
-            targets = await LanguageAvailability().supportedLanguages
-                .filter { seen.insert($0.minimalIdentifier).inserted }
-                .sorted { LanguageNames.name($0.minimalIdentifier) < LanguageNames.name($1.minimalIdentifier) }
         }
-    }
-
-    private func displayName(_ id: String) -> String {
-        Locale(identifier: "en").localizedString(forIdentifier: id) ?? id
     }
 
     /// What listening needs before macOS 26, where there's no Apple Speech or Translation to fall back on.

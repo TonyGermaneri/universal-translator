@@ -23,15 +23,19 @@ struct LocalModel: Identifiable, Equatable, Sendable {
     let localName: String
     let bytes: Int64
     var contextLength = 4096
-    /// Chat markers for translation models.
+    /// Chat markers for the two Hy-MT2 tokenizers.
     var promptFormat: HyMT2Prompt.Format = .hy
     /// The runtime that loads a translation model.
     var engine: LocalEngine = .llamaCpp
+    /// Local Core ML bundle names mapped to their published names, including any parent folders.
+    var remoteFolders: [String: String] = [:]
 
     var isSingleFile: Bool { files == [localName] }
 
     func url(for file: String) -> URL {
-        let path = remoteFolder.isEmpty ? file : remoteFolder + "/" + file
+        let alias = remoteFolders.first { file.hasPrefix($0.key + "/") }
+        let published = alias.map { $0.value + file.dropFirst($0.key.count) } ?? file
+        let path = remoteFolder.isEmpty ? published : remoteFolder + "/" + published
         return URL(string: "https://huggingface.co/\(repository)/resolve/\(revision)/\(path)")!
     }
 
@@ -92,6 +96,13 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         localName: "Hy-MT2-7B-Q4_K_M.gguf", bytes: 4_620_000_000, promptFormat: .hunyuan
     )
 
+    static let translateGemma = LocalModel(
+        id: "translategemma-4b-q4", name: "TranslateGemma 4B",
+        summary: "On-device translation to and from Croatian.",
+        repository: "Menterium/translategemma-4b-it-GGUF", revision: "d1709f49e90452b9189e0144cc6826d199616921",
+        files: ["translategemma-4b-it-Q4_K_M.gguf"], localName: "translategemma-4b-it-Q4_K_M.gguf", bytes: 2_489_909_312
+    )
+
     private static let mlxFiles = ["config.json", "generation_config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"]
 
     /// Hy-MT2 1.8B for MLX, 8-bit. Tencent publishes GGUF only; this is a community conversion of Tencent's
@@ -113,6 +124,31 @@ struct LocalModel: Identifiable, Equatable, Sendable {
     )
 
     private static let coreMLFiles = ["analytics/coremldata.bin", "coremldata.bin", "model.mil", "weights/weight.bin"]
+
+    // FluidAudio opens the v2 Core ML graphs under their original bundle names.
+    static let supertonic3 = LocalModel(
+        id: "supertonic-3-v2-int8", name: "Supertonic 3",
+        summary: "Ten on-device voices for 31 languages.",
+        repository: "FluidInference/supertonic-3-coreml", revision: "2b5b939dfa1bca362c5212dcafeb8aadde90b1bc",
+        files: [
+            "tts.json", "unicode_indexer.json", "LICENSE",
+            "voice_styles/F1.json", "voice_styles/F2.json", "voice_styles/F3.json", "voice_styles/F4.json", "voice_styles/F5.json",
+            "voice_styles/M1.json", "voice_styles/M2.json", "voice_styles/M3.json", "voice_styles/M4.json", "voice_styles/M5.json",
+            "TextEncoder.mlmodelc/analytics/coremldata.bin", "TextEncoder.mlmodelc/coremldata.bin",
+            "TextEncoder.mlmodelc/model.mil", "TextEncoder.mlmodelc/weights/weight.bin",
+            "DurationPredictor.mlmodelc/analytics/coremldata.bin", "DurationPredictor.mlmodelc/coremldata.bin",
+            "DurationPredictor.mlmodelc/model.mil", "DurationPredictor.mlmodelc/weights/weight.bin",
+            "VectorEstimatorVariants/VectorEstimator_int8.mlmodelc/analytics/coremldata.bin", "VectorEstimatorVariants/VectorEstimator_int8.mlmodelc/coremldata.bin",
+            "VectorEstimatorVariants/VectorEstimator_int8.mlmodelc/model.mil", "VectorEstimatorVariants/VectorEstimator_int8.mlmodelc/weights/weight.bin",
+            "Vocoder.mlmodelc/analytics/coremldata.bin", "Vocoder.mlmodelc/coremldata.bin",
+            "Vocoder.mlmodelc/model.mil", "Vocoder.mlmodelc/weights/weight.bin",
+        ], localName: "supertonic-3", bytes: 138_631_803,
+        remoteFolders: [
+            "TextEncoder.mlmodelc": "TextEncoder_v2.mlmodelc",
+            "DurationPredictor.mlmodelc": "DurationPredictor_v2.mlmodelc",
+            "VectorEstimatorVariants/VectorEstimator_int8.mlmodelc": "VectorEstimatorVariants/VectorEstimator_v2_int8.mlmodelc",
+        ]
+    )
 
     /// Silero VAD v6 (MIT), Core ML conversion by FluidInference: speech probability per 32 ms.
     static let sileroVAD = LocalModel(
@@ -159,22 +195,26 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         return ["en", "es", "fr", "de", "it", "pt"].contains(code) ? nemotronLatin : nemotronMultilingual
     }
 
-    /// The live and second-pass translation models for an engine.
-    static func live(_ engine: LocalEngine) -> LocalModel { engine == .mlx ? hyMT2SmallMLX : hyMT2Small }
-    static func reviser(_ engine: LocalEngine) -> LocalModel { engine == .mlx ? hyMT2LargeMLX : hyMT2Large }
+    static func live(for settings: AppSettings) -> LocalModel {
+        if settings.includesCroatian { return translateGemma }
+        return settings.translation.localEngine == .mlx ? hyMT2SmallMLX : hyMT2Small
+    }
 
-    static func translationModels(_ engine: LocalEngine) -> [LocalModel] { [live(engine), reviser(engine)] }
-    static let translationModels = [hyMT2Small, hyMT2Large, hyMT2SmallMLX, hyMT2LargeMLX]
+    static func reviser(for settings: AppSettings) -> LocalModel {
+        if settings.includesCroatian { return translateGemma }
+        return settings.translation.localEngine == .mlx ? hyMT2LargeMLX : hyMT2Large
+    }
+
+    static let translationModels = [hyMT2Small, hyMT2Large, hyMT2SmallMLX, hyMT2LargeMLX, translateGemma]
     static let speechModels = [sileroVAD, smartTurn]
     static let recognitionModels = [nemotronLatin, nemotronMultilingual]
-    static let catalog = translationModels + speechModels + recognitionModels
+    static let catalog = translationModels + speechModels + recognitionModels + [supertonic3]
 }
 
-/// Downloads, stores and loads on-device models. Loaded translation models are shared, so switching
-/// settings doesn't reload them.
+/// Downloads and stores on-device models. Keeps translation runners and the selected speech model in memory.
 @MainActor
 @Observable
-final class LocalModelStore {
+final class LocalModelStore: NeuralSpeechRendering {
     static let shared = LocalModelStore()
 
     enum State: Equatable {
@@ -189,9 +229,14 @@ final class LocalModelStore {
     private(set) var states: [String: State] = [:]
     /// Why the last manual import of a model was refused (shown next to its Choose button).
     private(set) var importErrors: [String: String] = [:]
+    let nemotron = NemotronPreloader(directory: LocalModelStore.directory, defaults: SettingsStore.defaultSuite) {
+        try await NemotronRecognizer.loadWeights(from: $0)
+    }
+    @ObservationIgnored private var selectedSpeechModel: LocalModel?
     @ObservationIgnored private var downloads: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var transfers: [String: URLSessionDownloadTask] = [:]
     @ObservationIgnored private var runners: [String: any CompletionRunner] = [:]
+    @ObservationIgnored private var voiceRenderer: SupertonicSpeech?
     @ObservationIgnored private let log = Logger(subsystem: "UniversalTranslator", category: "models")
 
     nonisolated static var directory: URL {
@@ -228,10 +273,31 @@ final class LocalModelStore {
     }
 
     func isDownloaded(_ model: LocalModel) -> Bool {
-        FileManager.default.fileExists(atPath: path(model).path)
+        let url = path(model)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        if model == .supertonic3 { return SupertonicSpeech.isInstalled(at: url) }
+        return true
     }
 
     func state(_ model: LocalModel) -> State { states[model.id] ?? .notDownloaded }
+
+    var isVoiceModelInstalled: Bool { state(.supertonic3) == .ready }
+
+    func renderVoice(_ request: NeuralSpeechRequest) async throws -> Data {
+        guard isVoiceModelInstalled else { throw SupertonicSpeech.Failure.missingAssets }
+        let renderer = voiceRenderer ?? SupertonicSpeech(directory: path(.supertonic3))
+        voiceRenderer = renderer
+        return try await renderer.render(request)
+    }
+
+    func selectSpeechModel(for settings: AppSettings) {
+        selectedSpeechModel = settings.recognizer == .nemotron ? .nemotron(for: settings.sourceLocale) : nil
+        updateSpeechPreload()
+    }
+
+    private func updateSpeechPreload() {
+        nemotron.select(selectedSpeechModel.flatMap { isDownloaded($0) ? $0 : nil })
+    }
 
     /// Starts downloading in the background (progress is published in `states`).
     func download(_ model: LocalModel) {
@@ -258,17 +324,22 @@ final class LocalModelStore {
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var done: Int64 = 0
             for file in model.files {
+                try Task.checkCancellation()
+                let bytesBeforeFile = done
                 let destination = model.isSingleFile
                     ? staging.appendingPathComponent(file)
                     : staging.appendingPathComponent(model.localName).appendingPathComponent(file)
                 try await fetch(model.url(for: file), to: destination, id: model.id) { [weak self] received in
-                    self?.states[model.id] = .downloading(min(1, Double(done + received) / Double(max(model.bytes, 1))))
+                    guard let self, case .downloading(let current) = states[model.id] else { return }
+                    let fraction = min(1, Double(bytesBeforeFile + received) / Double(max(model.bytes, 1)))
+                    if fraction > current { states[model.id] = .downloading(fraction) }
                 }
                 done += (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
             }
             states[model.id] = .verifying
             let downloaded = staging.appendingPathComponent(model.localName)
             try await Task.detached(priority: .userInitiated) { try Self.verify(model, at: downloaded) }.value
+            try Task.checkCancellation()
             try? FileManager.default.removeItem(at: path(model))
             try FileManager.default.moveItem(at: downloaded, to: path(model))
             try? FileManager.default.removeItem(at: staging)
@@ -280,6 +351,7 @@ final class LocalModelStore {
             try? folder.setResourceValues(values)
             #endif
             states[model.id] = .ready
+            if model == selectedSpeechModel { updateSpeechPreload() }
             log.info("Downloaded \(model.name, privacy: .public)")
         } catch {
             try? FileManager.default.removeItem(at: staging)
@@ -333,6 +405,7 @@ final class LocalModelStore {
         do {
             try await Task.detached(priority: .userInitiated) { try Self.install(model, from: url, into: directory) }.value
             states[model.id] = .ready
+            if model == selectedSpeechModel { updateSpeechPreload() }
             log.info("Imported \(model.name, privacy: .public)")
             DebugLog.write("IMPORT \(model.id) ok")
         } catch {
@@ -397,15 +470,20 @@ final class LocalModelStore {
 
     /// Releases every loaded model (call when the app quits).
     func unloadAll() {
+        voiceRenderer = nil
+        selectedSpeechModel = nil
+        nemotron.select(nil)
         runners.values.forEach { $0.close() }
         runners = [:]
     }
 
     func delete(_ model: LocalModel) {
+        if model == .supertonic3 { voiceRenderer = nil }
         runners[model.id]?.close()
         runners[model.id] = nil
         try? FileManager.default.removeItem(at: path(model))
         states[model.id] = .notDownloaded
+        if model == selectedSpeechModel { nemotron.select(nil) }
     }
 
     /// The loaded translation model, loading it on first use (a second or two).
@@ -451,12 +529,13 @@ enum LocalModelError: LocalizedError {
     }
 }
 
-/// Translation with an on-device Hy-MT2 model (llama.cpp or MLX). Supports prefix forcing: the committed
+/// Translation with an on-device model. Supports prefix forcing: the committed
 /// translation is appended after the prompt, and the model continues it.
 @MainActor
 final class LocalLLMTranslator: SentenceTranslator {
     let supportsPrefix = true
     private let model: LocalModel
+    private let sourceLanguage: Locale.Language
     private let targetName: String
     private let targetCode: String
     private let glossary: [GlossaryEntry]
@@ -465,9 +544,10 @@ final class LocalLLMTranslator: SentenceTranslator {
     /// The previous hypothesis, used as the speculative draft for the next update of the same utterance.
     private var lastHypothesis = ""
 
-    init(model: LocalModel, targetName: String, targetCode: String, glossary: [GlossaryEntry] = [], style: String = "") {
+    init(model: LocalModel, sourceLanguage: Locale.Language, targetCode: String, glossary: [GlossaryEntry] = [], style: String = "") {
         self.model = model
-        self.targetName = targetName
+        self.sourceLanguage = sourceLanguage
+        self.targetName = LanguageNames.name(targetCode)
         self.targetCode = targetCode
         self.glossary = glossary
         self.style = style
@@ -479,19 +559,26 @@ final class LocalLLMTranslator: SentenceTranslator {
     /// 16–24); shorter keeps updates fast under GPU load and the provisional tail steadier.
     static let liveTokenBudget = 12
 
+    private func prompt(_ source: String, context: [TranslationContext]) -> String {
+        if model == .translateGemma {
+            return TranslateGemma.prompt(source: source, from: sourceLanguage, to: Locale.Language(identifier: targetCode),
+                                  context: context, glossary: glossary, style: style)
+        }
+        return HyMT2Prompt.make(source: source, targetName: targetName, targetCode: targetCode, context: context,
+                                glossary: glossary, style: style, format: model.promptFormat)
+    }
+
     func prepare() async throws {
         let runner = try await LocalModelStore.shared.runner(model)
         self.runner = runner
         // Process the instructions once so the first caption doesn't pay for it.
-        await runner.prewarm(prompt: HyMT2Prompt.make(source: "Hello.", targetName: targetName, targetCode: targetCode,
-                                                      context: [], format: model.promptFormat))
+        await runner.prewarm(prompt: prompt("Hello.", context: []))
     }
 
     func translate(source: String, prefix: String, context: [TranslationContext], isFinal: Bool) async throws -> String {
         if runner == nil { try await prepare() }
         guard let runner else { return source }
-        let prompt = HyMT2Prompt.make(source: source, targetName: targetName, targetCode: targetCode, context: context,
-                                      glossary: glossary, style: style, format: model.promptFormat) + prefix
+        let prompt = prompt(source, context: context) + prefix
         // Live steps only need the next few words: they're shown provisionally and agreed on next time.
         // Generating a whole speculative ending is slower and makes the provisional tail churn.
         let budget = isFinal ? HyMT2Prompt.maxTokens(forSource: source) : Self.liveTokenBudget
@@ -499,7 +586,7 @@ final class LocalLLMTranslator: SentenceTranslator {
         let draft = lastHypothesis.hasPrefix(prefix) && lastHypothesis.count > prefix.count
             ? String(lastHypothesis.dropFirst(prefix.count)) : nil
         let result = try await runner.complete(prompt: prompt, maxTokens: budget, draft: draft, healPrefix: !prefix.isEmpty,
-                                               stop: model.promptFormat.stop)
+                                               stop: model == .translateGemma ? PromptTemplate.gemma.stop : model.promptFormat.stop)
         DebugLog.write(String(format: "LLM %@ prompt %d tok %.0fms, gen %d tok (%d from draft) %.0fms", model.id,
                               result.promptTokensProcessed, result.promptMilliseconds,
                               result.generatedTokens, result.draftTokensAccepted, result.generationMilliseconds))

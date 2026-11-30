@@ -24,6 +24,8 @@ extension SentenceTranslator {
 enum TranslatorError: LocalizedError {
     case languagesNotInstalled(String, String)
     case unsupportedPair(String, String)
+    case unsupportedLocalPair(String, String)
+    case croatianUnavailable(String)
     case modelUnavailable(String)
     case noModelSelected
     case needsMacOS26(String)
@@ -34,6 +36,10 @@ enum TranslatorError: LocalizedError {
             return "The \(s) → \(t) translation languages aren't downloaded. Open Settings → Translation → Download languages."
         case .unsupportedPair(let s, let t):
             return "Apple Translation doesn't support \(s) → \(t)."
+        case .unsupportedLocalPair(let s, let t):
+            return "For \(s) → \(t), choose a model that supports both languages in Settings → Translation → LM Studio."
+        case .croatianUnavailable(let engine):
+            return "\(engine) doesn’t support this Croatian pair on this device. Choose a compatible model in Settings → Translation."
         case .modelUnavailable(let reason):
             return "The Apple Intelligence model is unavailable: \(reason)"
         case .noModelSelected:
@@ -111,6 +117,9 @@ final class AppleTranslator: SentenceTranslator {
             throw TranslatorError.languagesNotInstalled(LanguageNames.name(source.minimalIdentifier),
                                                         LanguageNames.name(target.minimalIdentifier))
         default:
+            if [source, target].contains(where: { $0.languageCode?.identifier == "hr" }) {
+                throw TranslatorError.croatianUnavailable("Apple Translation")
+            }
             throw TranslatorError.unsupportedPair(LanguageNames.name(source.minimalIdentifier),
                                                   LanguageNames.name(target.minimalIdentifier))
         }

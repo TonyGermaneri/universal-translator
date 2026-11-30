@@ -1,4 +1,5 @@
 import Foundation
+import FoundationModels
 import os
 import TranslatorCore
 
@@ -12,6 +13,7 @@ final class LiveTranslationController {
     private let log = Logger(subsystem: "UniversalTranslator", category: "translation")
 
     private var live: SentenceTranslator = PassthroughTranslator()
+    private var translatedLanguage: String?
     private var reviser: SentenceTranslator?
     private var policy = SimulPolicy(profile: .forTarget("en"), prefixForcing: false)
     private var revisionPolicy = RevisionPolicy()
@@ -59,6 +61,8 @@ final class LiveTranslationController {
     /// Called with the source tokens of every finished sentence (and the sentence's id) so the engine can
     /// drop them and later report their final transcript (`finalTranscript(_:for:)`).
     var onSentenceFinished: (([Token], UUID) -> Void)?
+    /// Successful first-pass finals from a translation backend, in the language it was configured to produce.
+    var onFinalTranslation: ((_ text: String, _ language: String) -> Void)?
     private(set) var lastError: String?
     /// Explains a fallback (e.g. a model that isn't downloaded yet); shown in Settings.
     private(set) var notice: String?
@@ -82,17 +86,29 @@ final class LiveTranslationController {
         lastError = nil
         notice = nil
         let models = LocalModelStore.shared
-        let small = LocalModel.live(s.translation.localEngine)
-        let large = LocalModel.reviser(s.translation.localEngine)
+        let small = LocalModel.live(for: s)
+        let large = LocalModel.reviser(for: s)
         let choice = try Self.translators(backend: s.translation.backend, revision: s.translation.revision, small: small,
                                           smallReady: models.isDownloaded(small), largeReady: models.isDownloaded(large),
                                           hasAppleModels: Platform.hasAppleModels)
-        let backend = choice.backend, revision = choice.revision
+        let backend = choice.backend
+        var revision = choice.revision
         notice = choice.notice
+        if s.includesCroatian {
+            if let error = TranslateGemma.unsupportedPair(in: s) {
+                if backend == .localLLM { throw error }
+                if revision == .localLLMLarge || revision == .localLLMSmall { revision = .off }
+            }
+            if #available(macOS 26, *), (backend == .appleIntelligence || revision == .appleIntelligence),
+               !SystemLanguageModel.default.supportsLocale(Locale(identifier: "hr-HR")) {
+                if backend == .appleIntelligence { throw TranslatorError.croatianUnavailable("Apple Intelligence") }
+                revision = .off
+            }
+        }
 
         let live: SentenceTranslator = switch backend {
         case .localLLM:
-            LocalLLMTranslator(model: small, targetName: targetName, targetCode: s.targetLanguage,
+            LocalLLMTranslator(model: small, sourceLanguage: source, targetCode: s.targetLanguage,
                                glossary: s.translation.glossary, style: s.translation.customInstructions)
         case .apple: try Self.appleTranslator(source: source, target: target, lowLatency: true)
         case .appleIntelligence:
@@ -105,17 +121,19 @@ final class LiveTranslationController {
         case .none: PassthroughTranslator()
         }
         try await live.prepare()
+        try Task.checkCancellation()
         self.live = live
+        translatedLanguage = backend == .none ? nil : s.targetLanguage
 
         reviser = nil
         if backend != .none {
             let candidate: SentenceTranslator? = switch revision {
             case .off: nil
             case .localLLMLarge:
-                LocalLLMTranslator(model: large, targetName: targetName, targetCode: s.targetLanguage,
+                LocalLLMTranslator(model: large, sourceLanguage: source, targetCode: s.targetLanguage,
                                    glossary: s.translation.glossary, style: s.translation.customInstructions)
             case .localLLMSmall:
-                LocalLLMTranslator(model: small, targetName: targetName, targetCode: s.targetLanguage,
+                LocalLLMTranslator(model: small, sourceLanguage: source, targetCode: s.targetLanguage,
                                    glossary: s.translation.glossary, style: s.translation.customInstructions)
             case .appleHighFidelity: try Self.appleTranslator(source: source, target: target, lowLatency: false)
             case .appleIntelligence:
@@ -208,6 +226,7 @@ final class LiveTranslationController {
         let started = now
         Task {
             var hypothesis: String
+            var language = translatedLanguage
             do {
                 hypothesis = try await translator.translate(source: request.source, prefix: request.prefix,
                                                             context: context, isFinal: request.isFinal)
@@ -217,6 +236,7 @@ final class LiveTranslationController {
                 lastError = error.localizedDescription
                 // A failed final still finishes the sentence (showing the original) so captions keep flowing.
                 hypothesis = request.isFinal ? request.source : ""
+                language = nil
             }
             guard gen == generation else { return }
             if policy.profile.unit == .character { hypothesis = TextJoiner.normalizeSpacelessSpacing(hypothesis) }
@@ -228,7 +248,9 @@ final class LiveTranslationController {
                                   request.isFinal ? "final" : "     ", request.source, hypothesis))
             inFlight = nil
             if !hypothesis.isEmpty || request.isFinal {
-                apply(policy.receive(request, hypothesis: hypothesis, now: now), request: request)
+                let outcome = policy.receive(request, hypothesis: hypothesis, now: now)
+                apply(outcome, request: request)
+                if let finished = outcome.finished, let language { onFinalTranslation?(finished.translation, language) }
             }
             pump()
         }
@@ -432,14 +454,15 @@ extension LiveTranslationController {
             if backend == .localLLM, !smallReady { throw LocalModelError.notDownloaded(small.name) }
         }
         if backend == .localLLM, !smallReady {
+            if small == .translateGemma { throw LocalModelError.notDownloaded(small.name) }
             backend = .apple
             notice = "Using Apple Translation until \(small.name) is downloaded (Settings → Translation)."
         }
         if revision == .localLLMLarge, !largeReady {
             // Apple's reviser disagrees with an LLM's wording too often to be worth the churn.
-            revision = backend == .localLLM || !hasAppleModels ? .off : .appleHighFidelity
+            revision = backend == .localLLM || !hasAppleModels || small == .translateGemma ? .off : .appleHighFidelity
         }
-        if revision == .localLLMSmall, !smallReady { revision = hasAppleModels ? .appleHighFidelity : .off }
+        if revision == .localLLMSmall, !smallReady { revision = hasAppleModels && small != .translateGemma ? .appleHighFidelity : .off }
         return (backend, revision, notice)
     }
 

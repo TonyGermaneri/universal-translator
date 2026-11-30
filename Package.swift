@@ -108,7 +108,7 @@ let package = Package(
         // `@testable import` of the executable.
         .testTarget(
             name: "UniversalTranslatorTests",
-            dependencies: ["UniversalTranslator"],
+            dependencies: ["UniversalTranslator", "TranslatorCore", .product(name: "FluidAudio", package: "FluidAudio")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

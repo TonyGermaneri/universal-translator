@@ -126,6 +126,15 @@ else
     if [[ -z "$stamp" ]]; then fail "the app has no build identity (UTBuildDescription)"
     elif [[ "$stamp" == "$want" ]]; then pass "build identity $stamp"
     else fail "the app says it's build $stamp, but this is $want"; fi
+
+    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null)"
+    release="${VERSION:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null)}"
+    release="${release#v}"
+    release="${release%%-*}"
+    release="${release:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)}"
+    [[ "$version" == "$release" ]] && pass "marketing version $release" || fail "expected marketing version $release, found $version"
+    cmp -s Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns" \
+        && pass "bundled icon matches the source artwork" || fail "bundled icon differs from Resources/AppIcon.icns"
 fi
 
 # --- network: the app downloads models with URLSession, which trusts only the keychain's roots. A TLS-inspecting

@@ -2,7 +2,6 @@ import AVFoundation
 import FoundationModels
 import Speech
 import SwiftUI
-import Translation
 import TranslatorCore
 import UniformTypeIdentifiers
 
@@ -22,6 +21,11 @@ struct SettingsScreen: View {
                         TranslationSettingsView(store: app.settings).navigationTitle("Translation")
                     } label: {
                         Label("Translation", systemImage: "translate")
+                    }
+                    NavigationLink {
+                        SpeechSettingsView(store: app.settings, speech: app.controller.speech).navigationTitle("Speech")
+                    } label: {
+                        Label("Speech", systemImage: "speaker.wave.2")
                     }
                     NavigationLink {
                         TimingSettingsView(store: app.settings).navigationTitle("Timing")
@@ -56,91 +60,6 @@ struct SettingsScreen: View {
     }
 }
 
-// MARK: - Languages
-
-/// The languages speech recognition and translation support (loaded once).
-@MainActor
-@Observable
-final class LanguageCatalog {
-    static let shared = LanguageCatalog()
-
-    private(set) var speechLocales: [Locale] = []
-    private(set) var installedSpeech: Set<String> = []
-    private(set) var targets: [Locale.Language] = []
-    @ObservationIgnored private var loaded = false
-
-    func load() async {
-        guard !loaded else { return }
-        loaded = true
-        speechLocales = await AppleRecognizer.supportedLocales
-            .sorted { Self.displayName($0.identifier(.bcp47)) < Self.displayName($1.identifier(.bcp47)) }
-        installedSpeech = Set(await AppleRecognizer.installedLocales.map { $0.identifier(.bcp47) })
-        var seen = Set<String>()
-        targets = await LanguageAvailability().supportedLanguages
-            .filter { seen.insert($0.minimalIdentifier).inserted }
-            .sorted { LanguageNames.name($0.minimalIdentifier) < LanguageNames.name($1.minimalIdentifier) }
-    }
-
-    static func displayName(_ id: String) -> String {
-        Locale(identifier: "en").localizedString(forIdentifier: id) ?? id
-    }
-
-    /// The speech locale to listen for when a translation language becomes the spoken one ("ja" → "ja-JP"):
-    /// this device's region if it's supported, otherwise the language's main region.
-    func speechLocale(for language: String) -> String? {
-        let wanted = Locale.Language(identifier: language)
-        let candidates = speechLocales.filter { locale in
-            guard locale.language.languageCode == wanted.languageCode else { return false }
-            guard wanted.languageCode?.identifier == "zh" else { return true }
-            // Traditional Chinese is spoken in Taiwan and Hong Kong, Simplified in mainland China.
-            let traditional = ["TW", "HK", "MO"].contains(locale.region?.identifier ?? "")
-            return traditional == (LanguageNames.translationLanguage(fromLocale: language).minimalIdentifier == "zh-Hant")
-        }
-        let mainRegion = Locale.Language(identifier: wanted.maximalIdentifier).region
-        let best = candidates.first { $0.region == Locale.current.region }
-            ?? candidates.first { $0.region == mainRegion }
-            ?? candidates.first
-        return best?.identifier(.bcp47)
-    }
-
-    /// Listens for the language it was translating into, and translates into the one it was listening for.
-    func swap(_ store: SettingsStore) {
-        guard let source = speechLocale(for: store.settings.targetLanguage) else { return }
-        let target = LanguageNames.translationLanguage(fromLocale: store.settings.sourceLocale).minimalIdentifier
-        store.settings.sourceLocale = source
-        store.settings.targetLanguage = target
-    }
-}
-
-struct LanguagePickers: View {
-    @Bindable var store: SettingsStore
-    private let catalog = LanguageCatalog.shared
-
-    var body: some View {
-        Section("Languages") {
-            Picker("I speak", selection: $store.settings.sourceLocale) {
-                if !catalog.speechLocales.contains(where: { $0.identifier(.bcp47) == store.settings.sourceLocale }) {
-                    Text(LanguageCatalog.displayName(store.settings.sourceLocale)).tag(store.settings.sourceLocale)
-                }
-                ForEach(catalog.speechLocales, id: \.self) { locale in
-                    let id = locale.identifier(.bcp47)
-                    Text(LanguageCatalog.displayName(id) + (catalog.installedSpeech.contains(id) ? "" : " (downloads on first use)")).tag(id)
-                }
-            }
-            Picker("Translate to", selection: $store.settings.targetLanguage) {
-                if !catalog.targets.contains(where: { $0.minimalIdentifier == store.settings.targetLanguage }) {
-                    Text(LanguageNames.name(store.settings.targetLanguage)).tag(store.settings.targetLanguage)
-                }
-                ForEach(catalog.targets, id: \.minimalIdentifier) { language in
-                    Text(LanguageNames.name(language.minimalIdentifier)).tag(language.minimalIdentifier)
-                }
-            }
-        }
-        .pickerStyle(.navigationLink)
-        .task { await catalog.load() }
-    }
-}
-
 // MARK: - Listening
 
 struct ListeningSettings: View {
@@ -162,8 +81,9 @@ struct ListeningSettings: View {
             case .nemotron:
                 let model = LocalModel.nemotron(for: store.settings.sourceLocale)
                 ModelRow(model: model, store: LocalModelStore.shared)
+                NemotronPreparationView(showsResult: true)
                 if LocalModelStore.shared.state(model) != .ready {
-                    Label("Apple Speech is used until the model is downloaded.", systemImage: "arrow.down.circle")
+                    Label(LanguageCatalog.shared.fallbackNote(for: store.settings.sourceLocale), systemImage: "arrow.down.circle")
                         .foregroundStyle(.orange)
                 }
                 Note("NVIDIA's streaming speech model on the Neural Engine. Words arrive every 0.56 s and are never revised, so captions start sooner and change less.")
@@ -244,7 +164,7 @@ struct AboutScreen: View {
 
             Section("About") {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
-                Note("Speech recognition: NVIDIA Nemotron 3.5 Streaming (Core ML, via FluidAudio) or Apple SpeechAnalyzer · Voice and end of turn: Silero VAD v6, Smart Turn v3.2 · Translation: Tencent Hy-MT2 (llama.cpp or MLX), Apple Translation, Apple Intelligence, or LM Studio · Policy: target-side local agreement with a forced prefix (IWSLT 2025/2026).")
+                Note("Speech recognition: NVIDIA Nemotron 3.5 Streaming (Core ML, via FluidAudio) or Apple SpeechAnalyzer · Voice and end of turn: Silero VAD v6, Smart Turn v3.2 · Translation: Tencent Hy-MT2 (llama.cpp or MLX), TranslateGemma 4B, Apple Translation, Apple Intelligence, or LM Studio · Policy: target-side local agreement with a forced prefix (IWSLT 2025/2026).")
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in

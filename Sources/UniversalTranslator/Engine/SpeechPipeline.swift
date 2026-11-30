@@ -26,7 +26,7 @@ final class SpeechPipeline: SpeechEngine {
     private let recognizer: SpeechRecognizer
     private let log = Logger(subsystem: "UniversalTranslator", category: "pipeline")
 
-    private let capture = AudioCapture()
+    private let capture: AudioCapture
     private var endpointer: Endpointer?
     private var timer: Timer?
 
@@ -59,11 +59,13 @@ final class SpeechPipeline: SpeechEngine {
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private var pausedAt: Double?
 
-    init(settings: SettingsStore, captions: CaptionStore, translation: LiveTranslationController, recognizer: SpeechRecognizer) {
+    init(settings: SettingsStore, captions: CaptionStore, translation: LiveTranslationController, recognizer: SpeechRecognizer,
+         microphoneMuted: OSAllocatedUnfairLock<Bool>) {
         self.settings = settings
         self.captions = captions
         self.translation = translation
         self.recognizer = recognizer
+        capture = AudioCapture(microphoneMuted: microphoneMuted)
         settings.observe { [weak self] old, new in
             guard let self else { return }
             if old.micSensitivity != new.micSensitivity || old.timing != new.timing {
@@ -85,12 +87,17 @@ final class SpeechPipeline: SpeechEngine {
         guard await AudioCapture.requestPermission(for: s.audioSource) else { throw EngineError.microphoneDenied }
         let memory = MemoryEstimate.of(s)
         DebugLog.write("MEMORY estimate \(memory.bytes) of \(memory.physicalMemory)")   // checked by tier3
-        let status: (String) -> Void = { [weak self] message in self?.captions.status = .preparing(message) }
+        try Task.checkCancellation()
+        let status: (String) -> Void = { [weak self] message in
+            if !Task.isCancelled { self?.captions.status = .preparing(message) }
+        }
 
         let terms = s.translation.glossary.map(\.source).filter { !$0.isEmpty }
         try await recognizer.prepare(locale: s.sourceLocale, contextualStrings: terms, status: status)
+        try Task.checkCancellation()
         status("Loading voice detection…")
         let (vad, turnModel) = await Endpointer.loadModels(timing: s.timing, status: status)
+        try Task.checkCancellation()
         endpointer = Endpointer(sensitivity: s.micSensitivity, timing: s.timing, vad: vad, turnModel: turnModel)
 
         transcript.reset()
@@ -104,7 +111,8 @@ final class SpeechPipeline: SpeechEngine {
         recognizer.onError = { [weak self] error in self?.captions.status = .error(error.localizedDescription) }
 
         status(s.audioSource == .microphone ? "Starting microphone…" : "Starting audio capture…")
-        try startCapture()
+        try await startCapture()
+        try Task.checkCancellation()
         captions.status = .listening
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -114,7 +122,8 @@ final class SpeechPipeline: SpeechEngine {
     func stop() async {
         timer?.invalidate()
         timer = nil
-        capture.stop()
+        if endpointer != nil { await capture.stop() }
+        captions.inputLevel = -120
         await recognizer.finish()
 
         // Translate whatever is left before stopping.
@@ -127,7 +136,7 @@ final class SpeechPipeline: SpeechEngine {
         captions.isSpeaking = false
     }
 
-    private func startCapture() throws {
+    private func startCapture() async throws {
         guard let endpointer else { return }
         let sink = recognizer.makeAudioSink()
         let paused = paused
@@ -136,20 +145,16 @@ final class SpeechPipeline: SpeechEngine {
             endpointer.process(buffer)
             sink(buffer)
         }
-        capture.onConfigurationChange = { [weak self] in
-            MainActor.assumeIsolated { self?.restartCapture() }
+        capture.onRouteStatus = { [weak self] message in
+            guard let self else { return }
+            if let message {
+                self.captions.inputLevel = -120
+                self.captions.status = .error(message)
+            } else {
+                self.captions.status = self.pausedAt == nil ? .listening : .paused
+            }
         }
-        try capture.start(settings: settings.settings)
-    }
-
-    /// The input device changed under the engine (unplugged headset, new default mic).
-    private func restartCapture() {
-        capture.stop()
-        do {
-            try startCapture()
-        } catch {
-            captions.status = .error(error.localizedDescription)
-        }
+        try await capture.start(settings: settings.settings)
     }
 
     func setPaused(_ value: Bool) {

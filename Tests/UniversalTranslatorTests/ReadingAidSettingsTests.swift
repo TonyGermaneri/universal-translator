@@ -130,8 +130,9 @@ import TranslatorCore
 
     @Test @MainActor func readingsGoUnderTheKanjiOnly() throws {
         let color = NSColor(srgbRed: 1, green: 0.5, blue: 0, alpha: 1)
+        let font = NSFont.systemFont(ofSize: 30)
         let text = NSAttributedString(string: "今日は田中さんに会います", attributes: [
-            .font: NSFont.systemFont(ofSize: 30), .foregroundColor: color,
+            .font: font, .foregroundColor: color,
         ])
         let annotated = Ruby.annotated(text, aids: [.furigana])
         var found: [String: String] = [:]
@@ -144,9 +145,12 @@ import TranslatorCore
             found[base] = CTRubyAnnotationGetTextForPosition(ruby, .after) as String?
         }
         #expect(found == ["今日": "きょう", "田中": "たなか", "会": "あ"])
-        // Lines with readings are taller, by about the readings' size.
-        let extra = Ruby.extraHeight(font: .systemFont(ofSize: 30))
-        #expect(extra >= 30 * Ruby.sizeFactor * 0.8 && extra <= 30 * Ruby.sizeFactor * 2, "\(extra)")
-        #expect(Ruby.size(of: annotated, width: nil).height >= Ruby.size(of: text, width: nil).height + extra - 1)
+        // The plain phrase and an isolated kanji can have different Core Text heights, even in the same font.
+        // Each should gain approximately the height of a reading when annotated.
+        let readingSize = font.pointSize * Ruby.sizeFactor
+        let phraseExtra = Ruby.size(of: annotated, width: nil).height - Ruby.size(of: text, width: nil).height
+        for extra in [Ruby.extraHeight(font: font), phraseExtra] {
+            #expect(extra >= readingSize * 0.8 && extra <= readingSize * 2, "\(extra)")
+        }
     }
 }

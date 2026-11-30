@@ -50,11 +50,13 @@ final class AppController {
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            controller.speech.stop()
             guard controller.isListening else { return }
             resumeWhenActive = true
             backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackgroundTask() }
             controller.stop()
         case .active:
+            endBackgroundTask()
             if resumeWhenActive, !controller.isListening {
                 resumeWhenActive = false
                 controller.start()

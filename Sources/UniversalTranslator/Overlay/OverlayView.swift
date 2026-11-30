@@ -106,6 +106,13 @@ struct CaptionBox: View {
         return VStack(alignment: o.alignment.horizontal, spacing: o.fontSize * 0.18) {
             if showsSource, o.sourceAbove { source(now: now) }
             translation(now: now)
+            if case .preparing = captions.status, LocalModelStore.shared.nemotron.state.isLoading {
+                NemotronPreparationView()
+                    .frame(width: min(300, max(1, textWidth)))
+                    .foregroundStyle(o.textColor.color)
+                    .tint(o.textColor.color)
+                    .padding(.horizontal, isMarquee && o.backgroundStyle == .box ? o.paddingH : 0)
+            }
             if showsSource, !o.sourceAbove { source(now: now) }
         }
         .multilineTextAlignment(o.alignment.text)

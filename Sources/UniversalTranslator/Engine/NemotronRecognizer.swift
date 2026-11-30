@@ -55,20 +55,26 @@ final class NemotronRecognizer: SpeechRecognizer {
     private static let analysisFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1,
                                                       interleaved: false)!
 
+    @concurrent nonisolated static func loadWeights(from directory: URL) async throws -> SharedNemotronMultilingualModels {
+        try await StreamingNemotronMultilingualAsrManager.preloadShared(from: directory)
+    }
+
     func prepare(locale identifier: String, contextualStrings: [String], status: @escaping (String) -> Void) async throws {
         let model = LocalModel.nemotron(for: identifier)
         let store = LocalModelStore.shared
         guard store.isDownloaded(model) else { throw LocalModelError.notDownloaded(model.name) }
-        status("Loading \(model.name)…")
-        let directory = store.path(model)
+        if store.nemotron.state.isLoading { status("Loading \(model.name)…") }
+        else { status("Preparing \(model.name)…") }
         let started = Date()
+        let shared = try await store.nemotron.prepared(for: model)
+        try Task.checkCancellation()
         let manager = StreamingNemotronMultilingualAsrManager()
-        let shared = try await StreamingNemotronMultilingualAsrManager.preloadShared(from: directory)
         try await manager.loadFromShared(shared)
         await manager.setLanguage(Self.modelLanguage(identifier))
         if !contextualStrings.isEmpty {
             await manager.setCustomVocabulary(contextualStrings.prefix(100).map { CustomVocabularyTerm(text: $0) })
         }
+        try Task.checkCancellation()
         log.info("Nemotron ready in \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s")
 
         let (stream, continuation) = AsyncStream.makeStream(of: Item.self)

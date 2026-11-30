@@ -30,10 +30,12 @@ struct TranslationSettingsView: View {
 
             Section {
                 Picker("Live translation", selection: $store.settings.translation.backend) {
-                    ForEach(TranslatorKind.selectable) { Text($0.title).tag($0) }
+                    ForEach(TranslatorKind.selectable) { backend in
+                        Text(backend == .localLLM && store.settings.includesCroatian ? "TranslateGemma 4B (on-device)" : backend.title).tag(backend)
+                    }
                 }
                 Note(backendNote)
-                if store.settings.translation.backend == .localLLM, localModels.state(smallModel) != .ready {
+                if store.settings.translation.backend == .localLLM, !store.settings.includesCroatian, localModels.state(smallModel) != .ready {
                     HStack {
                         Label(Platform.hasAppleModels ? "Apple Translation is used until \(smallModel.name) is downloaded."
                                                       : "Download \(smallModel.name) to start listening.",
@@ -50,10 +52,12 @@ struct TranslationSettingsView: View {
             }
 
             Section {
-                Picker("Second pass", selection: $store.settings.translation.revision) {
-                    ForEach(RevisionBackend.selectable) { Text($0.title).tag($0) }
+                Picker("Second pass", selection: revisionSelection) {
+                    ForEach(revisionChoices) { revision in
+                        Text(revision == .localLLMLarge && store.settings.includesCroatian ? "TranslateGemma 4B (on-device)" : revision.title).tag(revision)
+                    }
                 }
-                if store.settings.translation.revision == .localLLMLarge, localModels.state(largeModel) != .ready {
+                if revisionSelection.wrappedValue == .localLLMLarge, localModels.state(largeModel) != .ready {
                     HStack {
                         Label("The second pass is off until \(largeModel.name) is downloaded.",
                               systemImage: "arrow.down.circle")
@@ -73,15 +77,20 @@ struct TranslationSettingsView: View {
             MemorySection(settings: store.settings)
 
             Section {
-                Picker("Engine", selection: $store.settings.translation.localEngine) {
-                    ForEach(LocalEngine.allCases) { Text($0.title).tag($0) }
+                if store.settings.includesCroatian {
+                    ModelRow(model: .translateGemma, store: localModels)
+                    Note("TranslateGemma runs locally with llama.cpp for Croatian language pairs.")
+                } else {
+                    Picker("Engine", selection: $store.settings.translation.localEngine) {
+                        ForEach(LocalEngine.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    ForEach([smallModel, largeModel]) { model in
+                        ModelRow(model: model, store: localModels)
+                    }
+                    Note("On-device translation models run on your \(Platform.deviceName)'s GPU. They continue the translation already on screen instead of starting over each time, so live captions change far less. Nothing leaves your \(Platform.deviceName).")
+                    Note(engineNote)
                 }
-                .pickerStyle(.segmented)
-                ForEach(LocalModel.translationModels(store.settings.translation.localEngine)) { model in
-                    ModelRow(model: model, store: localModels)
-                }
-                Note("On-device translation models run on your \(Platform.deviceName)'s GPU. They continue the translation already on screen instead of starting over each time, so live captions change far less. Nothing leaves your \(Platform.deviceName).")
-                Note(engineNote)
             } header: {
                 Text("On-device translation models")
             }
@@ -158,12 +167,32 @@ struct TranslationSettingsView: View {
         .task(id: store.settings.translation.lmStudioURL) { if usesLMStudio { await loadModels() } }
     }
 
-    private var smallModel: LocalModel { LocalModel.live(store.settings.translation.localEngine) }
-    private var largeModel: LocalModel { LocalModel.reviser(store.settings.translation.localEngine) }
+    private var smallModel: LocalModel { LocalModel.live(for: store.settings) }
+    private var largeModel: LocalModel { LocalModel.reviser(for: store.settings) }
+
+    // The Croatian pair has one local model. A second pass with the same live model is already skipped.
+    private var revisionChoices: [RevisionBackend] {
+        guard store.settings.includesCroatian else { return RevisionBackend.selectable }
+        return RevisionBackend.selectable.filter {
+            $0 != .localLLMSmall && ($0 != .localLLMLarge || store.settings.translation.backend != .localLLM)
+        }
+    }
+
+    private var revisionSelection: Binding<RevisionBackend> {
+        Binding {
+            let revision = store.settings.translation.revision
+            guard store.settings.includesCroatian, revision == .localLLMLarge || revision == .localLLMSmall else { return revision }
+            return store.settings.translation.backend == .localLLM ? .off : .localLLMLarge
+        } set: { store.settings.translation.revision = $0 }
+    }
+
     /// Measured 2026-10-26: the 7B lifts chrF by 1.5-2.5 points (Japanese 62.1 → 64.6) and takes the app from about
     /// 1.6 GB to 6.4 GB.
     private var secondPassMemoryNote: String {
-        "Memory: \(largeModel.name) needs about \(MemoryEstimate.gigabytes(largeModel.bytes)) more while listening; "
+        if store.settings.includesCroatian {
+            return "TranslateGemma is loaded once when it handles both passes."
+        }
+        return "Memory: \(largeModel.name) needs about \(MemoryEstimate.gigabytes(largeModel.bytes)) more while listening; "
             + "Off adds nothing, and the 1.8B model shares live translation's when that runs on-device too. See the bar below."
     }
 
@@ -227,6 +256,9 @@ struct TranslationSettingsView: View {
 
     private var backendNote: String {
         switch store.settings.translation.backend {
+        case .localLLM where store.settings.includesCroatian:
+            return TranslateGemma.unsupportedPair(in: store.settings)?.localizedDescription
+                ?? "TranslateGemma translates Croatian on this device. Download the model below to use it in either direction."
         case .localLLM: return "Tencent's Hy-MT2 translation model running on your \(Platform.deviceName). It continues the committed translation as you speak (the approach of the top systems in the IWSLT simultaneous translation evaluations), with earlier sentences as context, so captions are steady and consistent. Download it below."
         case .apple: return "Fastest and fully on-device. The sentence so far is re-translated as you speak, and only the words that consecutive translations agree on are committed, so word order differences (like Japanese verbs coming last) settle before they're shown as final."
         case .appleIntelligence: return "Apple's on-device language model, with earlier sentences as context. Noticeably slower than Apple Translation for live captions; better suited to the second pass."

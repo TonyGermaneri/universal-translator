@@ -248,6 +248,9 @@ struct CaptionStage: View {
             Text(message)
                 .font(.title3)
                 .multilineTextAlignment(.center)
+            if LocalModelStore.shared.nemotron.state.isLoading {
+                NemotronPreparationView().frame(maxWidth: 280)
+            }
         }
         .foregroundStyle(.white.opacity(0.55))
         .frame(maxWidth: 420)
@@ -273,6 +276,7 @@ struct LanguageSheet: View {
         NavigationStack {
             Form {
                 LanguagePickers(store: store)
+                if LocalModelStore.shared.nemotron.state.isLoading { NemotronPreparationView() }
                 Section {
                     Button {
                         catalog.swap(store)

@@ -413,6 +413,52 @@ struct TranslationSettings: Codable, Equatable {
     var temperature: Double = 0.2
 }
 
+enum SpeechRate: String, Codable, CaseIterable {
+    case slower, normal, faster
+
+    var multiplier: Float {
+        switch self {
+        case .slower: return 0.8
+        case .normal: return 1
+        case .faster: return 1.2
+        }
+    }
+}
+
+enum SpeechVoiceModel: String, Codable, CaseIterable {
+    case apple, supertonic
+
+    var title: String { self == .apple ? "Apple Voices" : "Supertonic 3" }
+}
+
+struct SpeechOutputSettings: Codable, Equatable {
+    var enabled = false
+    var model: SpeechVoiceModel = .apple
+    var voices: [String: String] = [:]
+    var supertonicVoices: [String: String] = [:]
+    var rate: SpeechRate = .normal
+    var volume: Double = 1
+    var muteMicrophone = true
+
+    private func voiceKey(_ language: String, model: SpeechVoiceModel) -> String {
+        let locale = Locale.Language(identifier: language)
+        if model == .supertonic, let code = locale.languageCode?.identifier { return code }
+        return locale.minimalIdentifier
+    }
+
+    subscript(voiceFor language: String, model model: SpeechVoiceModel = .apple) -> String {
+        get {
+            let key = voiceKey(language, model: model)
+            return (model == .apple ? voices[key] : supertonicVoices[key]) ?? ""
+        }
+        set {
+            let key = voiceKey(language, model: model)
+            let value = newValue.isEmpty ? nil : newValue
+            if model == .apple { voices[key] = value } else { supertonicVoices[key] = value }
+        }
+    }
+}
+
 /// When text is stable enough to translate and commit.
 struct TimingSettings: Codable, Equatable {
     /// Responsive (0) ↔ Stable (1): how long translations may wait to settle and how much of the
@@ -457,6 +503,9 @@ struct AppSettings: Codable, Equatable {
     /// Nemotron falls back to Apple Speech until its model is downloaded.
     var recognizer: SpeechRecognizerKind = .nemotron
     var targetLanguage: String = "ja"
+    var includesCroatian: Bool {
+        [sourceLocale, targetLanguage].contains { Locale.Language(identifier: $0).languageCode?.identifier == "hr" }
+    }
     var audioSource: AudioSource = .microphone
     /// The app captured when `audioSource == .app`.
     var sourceAppBundleID: String = ""
@@ -470,6 +519,7 @@ struct AppSettings: Codable, Equatable {
     var saveTranscript = false
     var timing = TimingSettings()
     var translation = TranslationSettings()
+    var speech = SpeechOutputSettings()
     var overlay = OverlaySettings()
     var hotkeys = HotkeySettings()
     var hasCompletedFirstRun = false

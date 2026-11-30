@@ -136,6 +136,11 @@ final class SystemAudioCapture {
         } else {
             let own = AudioProcesses.processObject(pid: ProcessInfo.processInfo.processIdentifier).map { [$0] } ?? []
             description = CATapDescription(stereoGlobalTapButExcludeProcesses: own)
+            // Our process may first play audio after this tap is created.
+            if #available(macOS 26, *), let bundleID = Bundle.main.bundleIdentifier {
+                description.bundleIDs = [bundleID]
+                description.isProcessRestoreEnabled = true
+            }
         }
         description.uuid = UUID()
         description.name = "Universal Translator"

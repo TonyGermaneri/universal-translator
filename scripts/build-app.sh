@@ -10,7 +10,8 @@
 #                     "Apple Development" identity in the keychain, else ad-hoc)
 #   SECURE_TIMESTAMP  1 to timestamp the signature with Apple's server, which notarization requires (needs the
 #                     network, so it's off for everyday builds)
-#   VERSION           marketing version, e.g. 0.2.0 or v0.2.0 (default: the one in Resources/Info.plist)
+#   VERSION           marketing version (default: the most recent reachable release tag, or the source plist)
+#   ALLOW_DOWNGRADE   1 to deliberately replace a newer version with --install
 #   OUT_DIR           where the app goes (default: build)
 #   BUNDLE_ID         bundle identifier (default: com.germaneri.UniversalTranslator)
 #   MACOS_TARGET      26.4 (default) or 15: which of the two Mac builds to make (see Package.swift). 26.4 needs
@@ -75,8 +76,8 @@ install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/Mac
 for bundle in "$BIN_DIR"/*.bundle; do
     ditto "$bundle" "$APP/Contents/Resources/$(basename "$bundle")"
 done
-# "v0.2.0-rc1" → "0.2.0": the marketing version is numbers and dots only.
-SHORT_VERSION="${VERSION:-}"
+# Use the release line this source descends from, including for a local build with uncommitted changes.
+SHORT_VERSION="${VERSION:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)}"
 SHORT_VERSION="${SHORT_VERSION#v}"
 SHORT_VERSION="${SHORT_VERSION%%-*}"
 SHORT_VERSION="${SHORT_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)}"
@@ -93,9 +94,6 @@ sed -e "s/__BUNDLE_ID__/$BUNDLE_ID/" -e "s/__BUILD_NUMBER__/$(date +%Y%m%d%H%M)/
 BUILD_DESCRIBE="${BUILD_DESCRIBE:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 export BUILD_DESCRIBE   # Tests/tier2/check.sh compares the app's stamp with it
 /usr/libexec/PlistBuddy -c "Add :UTBuildDescription string $BUILD_DESCRIBE" "$APP/Contents/Info.plist"
-if [[ ! -f Resources/AppIcon.icns ]]; then
-    swift scripts/make-icon.swift Resources/AppIcon.icns
-fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 IDENTITY="${SIGN_IDENTITY:-}"
@@ -127,9 +125,18 @@ case "${1:-}" in
         open "$APP"
         ;;
     --install)
+        installed_app="/Applications/$APP_NAME.app"
+        if [[ -d "$installed_app" && "${ALLOW_DOWNGRADE:-0}" != 1 ]]; then
+            installed_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed_app/Contents/Info.plist")"
+            # The installed version must sort before or equal to this one, by numeric major, minor and patch.
+            if ! printf '%s\n' "$installed_version" "$SHORT_VERSION" | LC_ALL=C sort -s -c -t . -k1,1n -k2,2n -k3,3n 2>/dev/null; then
+                echo "Keeping $installed_app: installed version $installed_version is newer than $SHORT_VERSION." >&2
+                exit 1
+            fi
+        fi
         pkill -x UniversalTranslator 2>/dev/null || true
-        rm -rf "/Applications/$APP_NAME.app"
+        rm -rf "$installed_app"
         cp -R "$APP" /Applications/
-        open "/Applications/$APP_NAME.app"
+        open "$installed_app"
         ;;
 esac

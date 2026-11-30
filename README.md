@@ -8,6 +8,7 @@ It works like a simultaneous interpreter:
 - **Word order is handled automatically.** When the target language waits for the verb (Japanese, Korean, German), the translation waits for it too.
 - **It hears when a thought is finished.** A small end-of-turn model listens to intonation at every pause. Finished sentences are translated in full about 0.2 s after the speaker stops, and a hesitation mid-sentence doesn't cut the thought in two.
 - **A second pass reviews each finished utterance.** A stronger model re-translates it from the recognizer's final transcript, with the earlier sentences as context, and the caption is quietly corrected if the meaning changed.
+- **Spoken translations are optional.** Choose **Enable Speech** in the Mac menu bar to hear each finished translation once. **Speech Options** lets you switch between Apple voices and Supertonic 3, adjust the speaking rate, and preview voices in the target language.
 
 Everything runs on your Mac. The design follows the IWSLT 2025/2026 winning systems; see [docs/RESEARCH.md](docs/RESEARCH.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -24,6 +25,7 @@ There is also an [iPhone and iPad app](#iphone-and-ipad) with the same engine. I
   | NVIDIA Nemotron speech | 611 MB (Latin-script languages) or 664 MB (all languages) | Speech recognition |
   | Hy-MT2 1.8B | 1.1 GB (llama.cpp) or 1.9 GB (MLX) | Live translation |
   | Hy-MT2 7B | 4.6 GB (llama.cpp) or 4.2 GB (MLX) | Second pass (optional) |
+  | [TranslateGemma 4B](https://huggingface.co/google/translategemma-4b-it) | 2.49 GB (llama.cpp) | Translation to and from Croatian |
   | Silero VAD and Smart Turn | 18 MB | Voice and end-of-turn detection (fetched automatically) |
 
 - Optional: [LM Studio](https://lmstudio.ai), to use any local model instead
@@ -44,8 +46,8 @@ Tests/tier3/run.py --speaker    # the built app, live: first run, Dock, both eng
 The script signs with the first *Developer ID Application* or *Apple Development* identity in your keychain (override with `SIGN_IDENTITY`; change the bundle id with `BUNDLE_ID`). A stable signature means macOS keeps the microphone and system-audio permissions across rebuilds.
 
 On first launch the Settings window opens:
-1. Under **General**, download the **NVIDIA Nemotron** speech model. Apple Speech is used until it's downloaded.
-2. Under **Translation**, download **Hy-MT2 1.8B** and, optionally, **Hy-MT2 7B**. Apple Translation is used until then.
+1. Under **General**, download the **NVIDIA Nemotron** speech model. Apple Speech is used until it's downloaded. Nemotron warms up in the background when you select an input language or reopen the app. Settings shows the elapsed time and, after a completed load of that model, an estimated time remaining. You can start listening during warm-up. Subsequent sessions using the same model reuse it.
+2. For Croatian, select **Croatian (Croatia)** under **I speak** or **Croatian** under **Translate to**. Download **TranslateGemma 4B** when prompted. It translates both directions on-device. For other language pairs, download **Hy-MT2 1.8B** under **Translation** and, optionally, **Hy-MT2 7B**. Apple Translation is used until the live model is ready.
 3. Click **Start Listening** or press **⌃⌥⌘T**.
 
 On macOS 15 there's no Apple Speech or Apple Translation to fall back on: Settings → General lists the models to download under **Before you start**, and listening starts once they're in place.
@@ -250,6 +252,8 @@ Global shortcuts (rebindable; no Accessibility permission needed):
 | None by default | Show the transcript |
 
 The menu bar menu shows whether anything leaves the Mac. It also switches what to listen to (the microphone, all system audio, or an app that's playing audio), the target language, and the Responsive/Balanced/Stable timing.
+
+**Settings → Speech** on Mac, iPhone and iPad remembers each model’s voice for each target language. To hear the neural voices, select **Supertonic 3**, download the 139 MB pack, choose a voice, and click **Preview Voice**. One download includes all ten voices and supports 31 languages offline. For other target languages, the app uses an installed Apple voice. Speaking rate, volume, and microphone muting work with both models. [Supertonic 3 model and voice samples](https://huggingface.co/Supertone/supertonic-3) · [Core ML model license](https://huggingface.co/FluidInference/supertonic-3-coreml/blob/2b5b939dfa1bca362c5212dcafeb8aadde90b1bc/LICENSE)
 
 ## Testing and evaluation
 

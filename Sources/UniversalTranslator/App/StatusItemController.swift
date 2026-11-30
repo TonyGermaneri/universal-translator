@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import SwiftUI
 import TranslatorCore
 
 /// The menu bar icon and its menu.
@@ -44,6 +46,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let controller: TranslatorController = app.controller
 
         menu.addItem(disabled(statusLine))
+        if LocalModelStore.shared.nemotron.state.isLoading {
+            let progress = NSMenuItem()
+            let view = NSHostingView(rootView: NemotronPreparationView(showsResult: true)
+                .frame(width: 280, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 4))
+            view.setFrameSize(view.fittingSize)
+            progress.view = view
+            menu.addItem(progress)
+        }
         let privacy = PrivacyStatus.of(s)
         let privacyItem = disabled(privacy.leavesMac ? privacy.summary : "Everything stays on this Mac")
         privacyItem.image = NSImage(systemSymbolName: privacy.symbol, accessibilityDescription: privacy.title)
@@ -75,6 +85,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             item.state = s.targetLanguage == code ? .on : .off
             return item
         }))
+        let enableSpeech = action("Enable Speech", #selector(toggleSpeech))
+        enableSpeech.state = s.speech.enabled ? .on : .off
+        menu.addItem(enableSpeech)
+        menu.addItem(submenu("Speech Options", items: speechItems(s)))
         menu.addItem(submenu("Timing", items: Self.stabilityPresets.enumerated().map { index, preset in
             let item = action(preset.title, #selector(setStability(_:)))
             item.tag = index
@@ -95,7 +109,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(quit)
     }
 
-    static let quickTargets = ["ja", "es", "fr", "de", "it", "pt", "zh", "ko", "ar", "hi", "ru", "en"]
+    static let quickTargets = ["ja", "es", "fr", "de", "it", "pt", "zh", "ko", "ar", "hi", "ru", "en", "hr"]
 
     static let stabilityPresets: [(title: String, value: Double)] = [
         ("Responsive (shows words sooner)", 0.15),
@@ -135,6 +149,53 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         return items
     }
 
+    private func speechItems(_ s: AppSettings) -> [NSMenuItem] {
+        let speech = app.controller.speech
+        let selectedID = speech.selectedVoiceID
+        let models = SpeechVoiceModel.allCases.map { model in
+            let item = action(model.title, #selector(setVoiceModel(_:)))
+            item.representedObject = model.rawValue
+            item.state = model == s.speech.model ? .on : .off
+            return item
+        }
+        var voiceItems = speech.voiceChoices.map { voice in
+            let item = action(voice.title, #selector(setVoice(_:)))
+            item.representedObject = voice.id
+            item.state = voice.id == selectedID ? .on : .off
+            return item
+        }
+        if voiceItems.isEmpty { voiceItems.append(disabled("No installed voices for this language")) }
+
+        let rates = SpeechRate.allCases.map { rate in
+            let item = action(rate.rawValue.capitalized, #selector(setSpeechRate(_:)))
+            item.representedObject = rate.rawValue
+            item.state = s.speech.rate == rate ? .on : .off
+            return item
+        }
+        let previewTitle = speech.isPreviewing ? "Stop Preview" : "Preview Voice"
+        var items = [submenu("Voice Model", items: models)]
+        if s.speech.model == .supertonic {
+            if speech.neuralLanguage == nil {
+                items.append(disabled("Using an Apple voice for \(LanguageNames.name(s.targetLanguage))"))
+            } else {
+                switch LocalModelStore.shared.state(.supertonic3) {
+                case .notDownloaded, .failed:
+                    items.append(action("Download Supertonic 3 (139 MB)", #selector(downloadVoiceModel)))
+                case .downloading(let progress):
+                    items.append(disabled("Downloading Supertonic 3 · \(Fmt.percent(progress))"))
+                case .verifying:
+                    items.append(disabled("Checking Supertonic 3 files…"))
+                case .ready: break
+                }
+            }
+        }
+        items += [submenu("Voice for \(LanguageNames.name(s.targetLanguage))", items: voiceItems),
+                  submenu("Speaking Rate", items: rates),
+                  speech.canPreview ? action(previewTitle, #selector(previewVoice)) : disabled(previewTitle)]
+        if let error = speech.playbackError { items.append(disabled(error)) }
+        return items
+    }
+
     // MARK: Menu item helpers
 
     private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
@@ -161,6 +222,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func toggleListening() { app.controller.toggle() }
     @objc private func togglePause() { app.controller.togglePause() }
+    @objc private func toggleSpeech() { app.settings.settings.speech.enabled.toggle() }
+    @objc private func previewVoice() { app.controller.speech.togglePreview() }
+    @objc private func downloadVoiceModel() { LocalModelStore.shared.download(.supertonic3) }
+    @objc private func setVoiceModel(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? String, let model = SpeechVoiceModel(rawValue: value) {
+            app.settings.settings.speech.model = model
+        }
+    }
     @objc private func toggleOverlay() { app.overlay.toggleShown() }
     @objc private func toggleLock() { app.overlay.toggleLock() }
     @objc private func clearCaptions() { app.captions.clear() }
@@ -182,6 +251,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func setTarget(_ sender: NSMenuItem) {
         if let code = sender.representedObject as? String { app.settings.settings.targetLanguage = code }
+    }
+
+    @objc private func setVoice(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { app.controller.speech.selectedVoiceID = id }
+    }
+
+    @objc private func setSpeechRate(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? String, let rate = SpeechRate(rawValue: value) {
+            app.settings.settings.speech.rate = rate
+        }
     }
 
     @objc private func setStability(_ sender: NSMenuItem) {

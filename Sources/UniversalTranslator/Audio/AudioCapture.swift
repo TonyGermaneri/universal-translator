@@ -1,73 +1,25 @@
 import AVFoundation
 import os
 import TranslatorCore
-#if os(macOS)
-import CoreAudio
 
 struct AudioInputDevice: Identifiable, Hashable {
     var id: String { uid }
     let uid: String
     let name: String
-    let deviceID: AudioDeviceID
 }
 
 enum AudioDevices {
     static func inputDevices() -> [AudioInputDevice] {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return [] }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else { return [] }
-        return ids.compactMap { id in
-            guard inputChannelCount(id) > 0, let uid = string(id, kAudioDevicePropertyDeviceUID),
-                  let name = string(id, kAudioObjectPropertyName) else { return nil }
-            return AudioInputDevice(uid: uid, name: name, deviceID: id)
+        #if os(macOS)
+        return AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio,
+                                                position: .unspecified).devices.map {
+            AudioInputDevice(uid: $0.uniqueID, name: $0.localizedName)
         }
-    }
-
-    static func deviceID(forUID uid: String) -> AudioDeviceID? {
-        inputDevices().first { $0.uid == uid }?.deviceID
-    }
-
-    private static func inputChannelCount(_ id: AudioDeviceID) -> Int {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                                 mScope: kAudioDevicePropertyScopeInput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else { return 0 }
-        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
-    }
-
-    private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
-        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var value: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr,
-              let string = value?.takeRetainedValue() else { return nil }
-        return string as String
+        #else
+        return (AVAudioSession.sharedInstance().availableInputs ?? []).map { AudioInputDevice(uid: $0.uid, name: $0.portName) }
+        #endif
     }
 }
-#else
-/// A microphone the audio session can record from (built in, wired headset, Bluetooth, USB).
-struct AudioInputDevice: Identifiable, Hashable {
-    var id: String { uid }
-    let uid: String
-    let name: String
-}
-
-enum AudioDevices {
-    static func inputDevices() -> [AudioInputDevice] {
-        (AVAudioSession.sharedInstance().availableInputs ?? []).map { AudioInputDevice(uid: $0.uid, name: $0.portName) }
-    }
-}
-#endif
 
 /// Converts captured buffers to the format a consumer needs (e.g. 16 kHz mono for speech models).
 final class BufferConverter: @unchecked Sendable {
@@ -104,93 +56,133 @@ final class BufferConverter: @unchecked Sendable {
     }
 }
 
-/// Audio capture: the microphone (AVAudioEngine, optionally a specific input device), or audio other apps are
-/// playing (`SystemAudioCapture`).
+/// Captures a microphone or the audio other apps are playing.
+@MainActor
 final class AudioCapture {
     enum CaptureError: LocalizedError {
         case noInput
-        var errorDescription: String? { "No usable microphone input was found." }
+        case cannotStart(String)
+        var errorDescription: String? {
+            switch self {
+            case .noInput: return "No usable microphone input was found."
+            case .cannotStart(let name): return "Couldn’t start the microphone “\(name)”."
+            }
+        }
     }
 
-    private var engine = AVAudioEngine()
-    private var configObserver: NSObjectProtocol?
-    /// Called on the audio thread.
     var onBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
-    /// Called on the main thread when the input device changes underneath the engine.
-    var onConfigurationChange: (() -> Void)?
-
+    var onRouteStatus: (@MainActor @Sendable (String?) -> Void)?
     private var fileSource: FileAudioSource?
+    private let microphoneMuted: OSAllocatedUnfairLock<Bool>
     #if os(macOS)
+    private var microphone: MacMicrophoneCapture?
     private var systemAudio: SystemAudioCapture?
     #else
+    private var engine: AVAudioEngine?
+    private var microphoneTapInstalled = false
+    private var configObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     #endif
 
-    func start(settings: AppSettings) throws {
-        if let path = ProcessInfo.processInfo.environment["UT_AUDIO_FILE"], let onBuffer {
-            // Debug/test hook: stream an audio file in real time instead of the microphone.
-            // "~" is the app's own folder on iOS, where a test file can be copied.
+    init(microphoneMuted: OSAllocatedUnfairLock<Bool>) {
+        self.microphoneMuted = microphoneMuted
+    }
+
+    func start(settings: AppSettings) async throws {
+        guard let onBuffer else { return }
+        if let path = ProcessInfo.processInfo.environment["UT_AUDIO_FILE"] {
             fileSource = try FileAudioSource(url: URL(fileURLWithPath: (path as NSString).expandingTildeInPath), onBuffer: onBuffer)
             fileSource?.start()
             return
         }
         #if os(macOS)
-        switch settings.audioSource {
-        case .microphone:
-            try startMicrophone(deviceUID: settings.inputDeviceUID)
-        case .systemAudio, .app:
-            guard let onBuffer else { return }
+        if settings.audioSource != .microphone {
             let capture = SystemAudioCapture()
             let app = settings.audioSource == .app ? settings.sourceAppBundleID : nil
             try capture.start(bundleID: app, appName: settings.sourceAppName, onBuffer: onBuffer)
             systemAudio = capture
+            return
         }
+        let mic = MacMicrophoneCapture(preferredUID: settings.inputDeviceUID, onBuffer: microphoneSink(onBuffer)) { [weak self] message in
+            guard let self, self.microphone != nil else { return }
+            self.onRouteStatus?(message)
+        }
+        microphone = mic
+        try await mic.start()
         #else
         try startMicrophone(deviceUID: settings.inputDeviceUID)
         #endif
     }
 
-    private func startMicrophone(deviceUID: String) throws {
-        #if os(iOS)
-        try activateSession(preferredInput: deviceUID)
-        #endif
-        engine = AVAudioEngine()
-        let input = engine.inputNode
-        #if os(macOS)
-        if !deviceUID.isEmpty, var deviceID = AudioDevices.deviceID(forUID: deviceUID), let unit = input.audioUnit {
-            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                 &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+    private func microphoneSink(_ sink: @escaping @Sendable (AVAudioPCMBuffer) -> Void) -> @Sendable (AVAudioPCMBuffer) -> Void {
+        let muted = microphoneMuted
+        return { buffer in
+            if muted.withLock({ $0 }) {
+                // Preserve audio time while spoken output is muted for recognition.
+                for channel in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+                    if let data = channel.mData { memset(data, 0, Int(channel.mDataByteSize)) }
+                }
+            }
+            sink(buffer)
         }
-        #endif
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noInput }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.onBuffer?(buffer)
-        }
-        engine.prepare()
-        try engine.start()
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-        ) { [weak self] _ in self?.onConfigurationChange?() }
     }
 
-    func stop() {
+    func stop() async {
         fileSource?.stop()
         fileSource = nil
         #if os(macOS)
+        let mic = microphone
+        microphone = nil
+        await mic?.stop()
         systemAudio?.stop()
         systemAudio = nil
-        #endif
-        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
-        configObserver = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        #if os(iOS)
-        deactivateSession()
+        #else
+        stopMicrophone()
         #endif
     }
 
     #if os(iOS)
+    private func startMicrophone(deviceUID: String) throws {
+        guard let onBuffer else { return }
+        try activateSession(preferredInput: deviceUID)
+        let engine = AVAudioEngine()
+        self.engine = engine
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noInput }
+        let send = microphoneSink(onBuffer)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable buffer, _ in send(buffer) }
+        microphoneTapInstalled = true
+        engine.prepare()
+        try engine.start()
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self, weak engine] _ in
+            Task { @MainActor in
+                guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
+                self.restartMicrophone(deviceUID: deviceUID)
+            }
+        }
+    }
+
+    private func restartMicrophone(deviceUID: String) {
+        stopMicrophone()
+        do { try startMicrophone(deviceUID: deviceUID); onRouteStatus?(nil) }
+        catch { stopMicrophone(); onRouteStatus?(error.localizedDescription) }
+    }
+
+    private func stopMicrophone() {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
+        if microphoneTapInstalled {
+            engine?.inputNode.removeTap(onBus: 0)
+            engine?.stop()
+            microphoneTapInstalled = false
+        }
+        engine = nil
+        deactivateSession()
+    }
+
     /// Records alongside whatever else is playing (a video, music), from the chosen microphone if it's connected.
     private func activateSession(preferredInput uid: String) throws {
         let session = AVAudioSession.sharedInstance()
@@ -206,7 +198,12 @@ final class AudioCapture {
             ) { [weak self] note in
                 let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
-                if type == .ended { self?.onConfigurationChange?() }
+                if type == .ended {
+                    Task { @MainActor in
+                        guard let self, self.engine != nil else { return }
+                        self.restartMicrophone(deviceUID: uid)
+                    }
+                }
             }
         }
     }

@@ -7,14 +7,15 @@ final class TranslatorController {
     let settings: SettingsStore
     let captions: CaptionStore
     let translation: LiveTranslationController
+    let speech: SpeechOutput
     private let log = Logger(subsystem: "UniversalTranslator", category: "controller")
 
     private var engine: SpeechEngine?
     private(set) var isListening = false
     /// Listening, but audio is ignored until resumed (models stay loaded).
     private(set) var isPaused = false
-    private var isTransitioning = false
-    private var restartWork: DispatchWorkItem?
+    private var transition: Task<Void, Never>?
+    private var beginsNewSession = false
     var onStateChange: (() -> Void)?
     /// The session's transcript file, when saving it is on.
     let transcript = TranscriptAutosave()
@@ -22,7 +23,13 @@ final class TranslatorController {
     init(settings: SettingsStore, captions: CaptionStore) {
         self.settings = settings
         self.captions = captions
+        speech = SpeechOutput(settings: settings)
         translation = LiveTranslationController(captions: captions, settings: settings)
+        translation.onFinalTranslation = { [weak self] text, language in
+            guard let self, self.transition == nil, self.captions.status == .listening else { return }
+            self.speech.speakTranslation(text, language: language)
+        }
+        LocalModelStore.shared.selectSpeechModel(for: settings.settings)
         settings.observe { [weak self] old, new in self?.settingsChanged(old, new) }
         captions.onFinishedSentenceChange = { [weak self] s in
             self?.transcript.record(id: s.id, started: s.startedAt, source: s.source, translation: s.committed)
@@ -42,57 +49,44 @@ final class TranslatorController {
     /// Pauses or resumes; starts listening if it isn't.
     func togglePause() {
         guard isListening else { return start() }
-        guard !isTransitioning, let engine else { return }
+        guard transition == nil, let engine else { return }
         isPaused.toggle()
+        if isPaused { speech.stop() }
         engine.setPaused(isPaused)
         onStateChange?()
     }
 
     func start() {
-        guard !isListening, !isTransitioning else { return }
-        isTransitioning = true
+        guard !isListening else { return }
         isListening = true
-        beginTranscript(settings.settings)
+        beginsNewSession = true
+        LocalModelStore.shared.selectSpeechModel(for: settings.settings)
+        captions.status = .preparing("Preparing translation…")
+        updateEngine()
         onStateChange?()
-        Task {
-            await startEngine()
-            isTransitioning = false
-            onStateChange?()
-        }
     }
 
     func stop() {
-        guard isListening, !isTransitioning else { return }
-        isTransitioning = true
-        Task {
-            await stopEngine()
-            transcript.end()
-            isTransitioning = false
-            onStateChange?()
-        }
+        guard isListening else { return }
+        isListening = false
+        isPaused = false
+        captions.status = .idle
+        speech.stop()
+        updateEngine()
     }
 
-    private func startEngine() async {
+    private func startEngine() async throws {
         captions.status = .preparing("Preparing translation…")
-        do {
-            try checkRequiredModels()
-            try await translation.configure()
-            let recognizer = makeRecognizer()
-            DebugLog.write("RECOGNIZER \(recognizer.name)")
-            let engine = SpeechPipeline(settings: settings, captions: captions, translation: translation,
-                                        recognizer: recognizer)
-            self.engine = engine
-            try await engine.start()
-            log.info("Listening")
-        } catch {
-            log.error("Start failed: \(error.localizedDescription, privacy: .public)")
-            DebugLog.write("START failed: \(error.localizedDescription)")
-            await engine?.stop()
-            engine = nil
-            isListening = false
-            captions.status = .error(error.localizedDescription)
-            captions.touch()
-        }
+        try checkRequiredModels()
+        try await translation.configure()
+        try Task.checkCancellation()
+        let recognizer = makeRecognizer()
+        DebugLog.write("RECOGNIZER \(recognizer.name)")
+        let engine = SpeechPipeline(settings: settings, captions: captions, translation: translation,
+                                    recognizer: recognizer, microphoneMuted: speech.microphoneMuted)
+        self.engine = engine
+        try await engine.start()
+        log.info("Listening")
     }
 
     private func makeRecognizer() -> SpeechRecognizer {
@@ -122,25 +116,68 @@ final class TranslatorController {
     nonisolated static func requiredModels(for s: AppSettings) -> [LocalModel] {
         var required: [LocalModel] = [.nemotron(for: s.sourceLocale)]
         if s.translation.backend == .localLLM || s.translation.backend.needsAppleModels {
-            required.append(.live(s.translation.localEngine))
+            required.append(.live(for: s))
         }
         return required
     }
 
-    private func stopEngine() async {
-        await engine?.stop()
-        engine = nil
-        isListening = false
-        isPaused = false
-        captions.status = .idle
-        captions.isSpeaking = false
+    private func closeEngine() async {
+        guard let engine else { return }
+        self.engine = nil
+        // Let a session finish draining even if a new start or language change arrives during teardown.
+        await Task { await engine.stop() }.value
+    }
+
+    /// Only the latest request may start capture. A replacement waits for the old session to leave the pipeline.
+    private func updateEngine(debounce: Bool = false) {
+        let previous = transition
+        previous?.cancel()
+        transition = Task {
+            await previous?.value
+            if debounce { try? await Task.sleep(for: .milliseconds(800)) }
+            guard !Task.isCancelled else { return }
+            await closeEngine()
+            guard !Task.isCancelled else { return }
+            // Finish any old session after its final captions have drained, including a quick stop and restart.
+            if beginsNewSession || !isListening {
+                transcript.end()
+                if isListening { beginTranscript(settings.settings) }
+                beginsNewSession = false
+            }
+            if isListening {
+                do {
+                    try await startEngine()
+                    try Task.checkCancellation()
+                    if isPaused { engine?.setPaused(true) }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    log.error("Start failed: \(error.localizedDescription, privacy: .public)")
+                    DebugLog.write("START failed: \(error.localizedDescription)")
+                    await closeEngine()
+                    guard !Task.isCancelled else { return }
+                    transcript.end()
+                    isListening = false
+                    isPaused = false
+                    captions.status = .error(error.localizedDescription)
+                    captions.touch()
+                }
+            } else {
+                captions.status = .idle
+                captions.isSpeaking = false
+            }
+            transition = nil
+            onStateChange?()
+        }
     }
 
     /// Restarts listening when a setting that the running engine depends on changes.
     private func settingsChanged(_ old: AppSettings, _ new: AppSettings) {
+        if old.sourceLocale != new.sourceLocale || old.recognizer != new.recognizer {
+            LocalModelStore.shared.selectSpeechModel(for: new)
+        }
         if case .error = captions.status, !isListening { captions.status = .idle }
         guard isListening else { return }
-        if old.saveTranscript != new.saveTranscript {
+        if !beginsNewSession, old.saveTranscript != new.saveTranscript {
             if new.saveTranscript { beginTranscript(new) } else { transcript.end() }
         }
         let needsRestart = old.sourceLocale != new.sourceLocale
@@ -162,25 +199,7 @@ final class TranslatorController {
             || old.translation.glossary != new.translation.glossary
             || old.translation.contextSentences != new.translation.contextSentences
         guard needsRestart else { return }
-        // Debounced: text fields change on every keystroke.
-        restartWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.restart() }
-        }
-        restartWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
-    }
-
-    private func restart() {
-        guard isListening, !isTransitioning else { return }
-        isTransitioning = true
-        Task {
-            await engine?.stop()
-            engine = nil
-            await startEngine()
-            if isPaused { engine?.setPaused(true) }
-            isTransitioning = false
-            onStateChange?()
-        }
+        speech.stop()
+        updateEngine(debounce: true)
     }
 }

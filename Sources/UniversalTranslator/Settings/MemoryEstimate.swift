@@ -44,18 +44,17 @@ struct MemoryEstimate: Equatable {
                 + (s.timing.smartTurn ? LocalModel.smartTurn.bytes : 0)
             parts.append(Part(kind: .speech, title: "Speech recognition: \(model.name)", bytes: model.bytes + endpointing))
         }
-        let engine = s.translation.localEngine
-        let live = s.translation.backend == .localLLM ? LocalModel.live(engine) : nil
+        let live = s.translation.backend == .localLLM ? LocalModel.live(for: s) : nil
         if let live {
             parts.append(Part(kind: .live, title: "Live translation: \(live.name)", bytes: live.bytes))
         }
         // A second pass with the live model shares it (LiveTranslationController loads it once).
         let second: LocalModel? = switch s.translation.revision {
-        case .localLLMLarge: LocalModel.reviser(engine)
-        case .localLLMSmall: live == nil ? LocalModel.live(engine) : nil
+        case .localLLMLarge: LocalModel.reviser(for: s)
+        case .localLLMSmall: LocalModel.live(for: s)
         default: nil
         }
-        if let second {
+        if let second, second != live {
             parts.append(Part(kind: .secondPass, title: "Second pass: \(second.name)", bytes: second.bytes))
         }
         return MemoryEstimate(parts: parts, physicalMemory: physicalMemory)

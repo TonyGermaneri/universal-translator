@@ -20,8 +20,11 @@ final class SettingsStore {
 
     /// `UT_DEFAULTS_SUITE` (testing) keeps settings in a separate defaults domain so evaluation runs
     /// start from defaults and never touch the user's settings.
-    init(defaults: UserDefaults = ProcessInfo.processInfo.environment["UT_DEFAULTS_SUITE"]
-        .flatMap { UserDefaults(suiteName: $0) } ?? .standard) {
+    nonisolated static var defaultSuite: UserDefaults {
+        ProcessInfo.processInfo.environment["UT_DEFAULTS_SUITE"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
+    }
+
+    init(defaults: UserDefaults = SettingsStore.defaultSuite) {
         self.defaults = defaults
         settings = Self.load(from: defaults)
     }

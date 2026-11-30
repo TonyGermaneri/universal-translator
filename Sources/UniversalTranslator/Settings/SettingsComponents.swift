@@ -163,17 +163,23 @@ struct LevelMeter: View {
     let level: Double
 
     var body: some View {
-        GeometryReader { geo in
-            let fraction = max(0, min(1, (level + 70) / 70))
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.secondary.opacity(0.2))
-                Capsule()
-                    .fill(LinearGradient(colors: [.green, .yellow, .red], startPoint: .leading, endPoint: .trailing))
-                    .frame(width: geo.size.width * fraction)
-                    .mask(alignment: .leading) { Capsule().frame(width: geo.size.width) }
+        let fraction = level.isFinite ? max(0, min(1, (level + 96) / 96)) : 0
+        let reading = level.isFinite && level > -120 ? String(format: "%.0f dBFS", level) : "≤ −120 dBFS"
+        HStack(spacing: 8) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.2))
+                    LinearGradient(colors: [.green, .yellow, .red], startPoint: .leading, endPoint: .trailing)
+                        .mask(alignment: .leading) { Capsule().frame(width: geo.size.width * fraction) }
+                }
             }
+            .frame(height: 6)
+            .animation(.linear(duration: 0.08), value: fraction)
+            Text(reading).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                .frame(minWidth: 68, alignment: .trailing)
         }
-        .frame(height: 6)
-        .animation(.linear(duration: 0.08), value: level)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Input level")
+        .accessibilityValue(reading)
     }
 }
