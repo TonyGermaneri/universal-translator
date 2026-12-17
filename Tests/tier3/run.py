@@ -15,10 +15,14 @@ checks behind the macOS 15 port and the Dock icon.
                    recognition error, chrF against the reference English, caption lag (limits in TO_ENGLISH)
   to_english_mlx   the same on MLX
   second_pass      Japanese speech with the Hy-MT2 7B second pass: captions revised, English no worse than before
+  memory_release   after Stop Listening the translation models are freed (UT_IDLE_RELEASE shortens the 90 s)
+  memory_pressure  macOS memory pressure while listening frees the 7B; captions go on with the 1.8B
+  memory_squeeze   the same with real pressure: memory taken from macOS until it warns (only with --squeeze: the
+                   Mac swaps for a few seconds)
   system_audio     a tapped process (UT_TAP_PID), launched with `open` so the app asks for its own permission
   mic              the real microphone hearing speech the Mac says aloud (only with --speaker: it plays out loud)
 
-usage: Tests/tier3/run.py [--only NAME ...] [--speaker] [--quick] [--keep DIR]
+usage: Tests/tier3/run.py [--only NAME ...] [--speaker] [--squeeze] [--quick] [--keep DIR]
   --quick   two passages per engine instead of four; for to_english one per language instead of two
 Build first (scripts/build-app.sh). Needs the models downloaded; a test that can't run says why and counts as a skip,
 listed at the end. One run at a time: it refuses to start while any copy of the app is running.
@@ -711,6 +715,133 @@ def test_second_pass(work, args):
             f"memory {peak / 2 ** 30:.1f} GB (estimate {estimate / 2 ** 30:.1f})")
 
 
+SMALL_ID, LARGE_ID = "hy-mt2-1.8b-q4", "hy-mt2-7b-q4"
+LARGE = ("Hy-MT2 7B", "Hy-MT2-7B-Q4_K_M.gguf")
+
+
+def resident(pid):
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return int(out) * 1024 if out.isdigit() else 0
+
+
+def log_time(log, pattern):
+    """Seconds after launch of the first log line matching `pattern`, or None."""
+    m = re.search(r"^\[ *([\d.]+)\] " + pattern, log, re.M)
+    return float(m.group(1)) if m else None
+
+
+def listening_with_both_models(work, name, **hooks):
+    """The app listening to the meeting passage (English → Japanese) with the 1.8B live and the 7B second pass,
+    with extra test hooks. Returns (pid, log path, audio seconds) once both models are loaded."""
+    require_models(*NEEDED.items(), LIVE["llamaCpp"], LARGE)
+    audio, log = os.path.join(work, f"{name}.aiff"), os.path.join(work, f"{name}.log")
+    say(evaluate.PASSAGES["meeting"] + " [[slnc 3000]]", out=audio)
+    duration = float(re.search(r"estimated duration: ([\d.]+)", subprocess.run(
+        ["afinfo", audio], capture_output=True, text=True).stdout).group(1))
+    settings(translation={"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "llamaCpp"})
+    launch(dict({"UT_AUDIO_FILE": audio, "UT_AUTOSTART": "1", "UT_DEBUG_LOG": log}, **hooks))
+    assert wait_for(log, rf"MEMORY loaded {LARGE_ID}", 90), "the 7B second pass never loaded"
+    assert wait_for(log, rf"MEMORY loaded {SMALL_ID}", 5), "the 1.8B never loaded"
+    pid = subprocess.run(["pgrep", "-nx", "UniversalTranslator"], capture_output=True, text=True).stdout.strip()
+    assert pid, "the app isn't running"
+    return int(pid), log, duration
+
+
+def test_memory_release(work, args):
+    """Measured 2026-12-03: the models (7.3 GB wired with the 7B) stayed in memory from the first Start until quit.
+    Now they're freed a while after listening stops: here 5 s (UT_IDLE_RELEASE) after a stop at the passage's end."""
+    stop_at = 75  # seconds after launch: the passage (about 30 s) has been heard; checked against the log below
+    pid, log, duration = listening_with_both_models(work, "memory-release", UT_STOP_AT=str(stop_at),
+                                                    UT_IDLE_RELEASE="5")
+    peak, deadline = 0, time.time() + stop_at + 60
+    while not wait_for(log, r"MEMORY released", 0.5):
+        peak = max(peak, resident(pid))
+        assert time.time() < deadline, "the models were never freed after Stop Listening"
+    assert wait_for(log, rf"MEMORY released {SMALL_ID} \(idle\)", 5) and \
+        wait_for(log, rf"MEMORY released {LARGE_ID} \(idle\)", 5), "not every translation model was freed"
+    text = open(log, encoding="utf-8").read()
+    released = log_time(text, "MEMORY released")
+    # Log times count from the app's first log line, a moment after launch.
+    assert released >= stop_at + 4, f"freed {released:.1f} s after launch, before the delay after the stop ({stop_at} s)"
+    assert stalled_at(evaluate.PASSAGES["meeting"], text) is None, "the passage wasn't heard to its end before the stop"
+    time.sleep(3)  # llama.cpp frees off the main thread
+    after = resident(pid)
+    models = sum(os.path.getsize(os.path.join(MODELS, f)) for f in (LIVE["llamaCpp"][1], LARGE[1]))
+    assert peak - after >= 0.8 * models, \
+        f"resident memory {peak / 2 ** 30:.1f} → {after / 2 ** 30:.1f} GB after the release; the models are {models / 2 ** 30:.1f} GB"
+    return f"{peak / 2 ** 30:.1f} GB while listening → {after / 2 ** 30:.1f} GB {released - stop_at:.0f} s after Stop"
+
+
+def test_memory_pressure(work, args):
+    """macOS reporting memory pressure while listening frees the 7B second pass (the models are wired memory, which
+    macOS can't reclaim itself); the 1.8B keeps captioning. UT_MEMORY_PRESSURE_AT reports it as macOS would."""
+    pid, log, duration = listening_with_both_models(work, "memory-pressure", UT_MEMORY_PRESSURE_AT="20:warning")
+    peak, deadline = 0, time.time() + 60
+    while not wait_for(log, rf"MEMORY released {LARGE_ID} \(pressure\)", 0.5):
+        peak = max(peak, resident(pid))
+        assert time.time() < deadline, "memory pressure didn't free the 7B"
+    released = log_time(open(log, encoding="utf-8").read(), rf"MEMORY released {LARGE_ID}")
+    time.sleep(3)
+    after = resident(pid)
+    # The rest of the passage, then a little for its last caption.
+    started = log_time(open(log, encoding="utf-8").read(), "ENDPOINT") or 0
+    time.sleep(max(0, started + duration + 3 - released))
+    quit_app()
+    text = open(log, encoding="utf-8").read()
+    assert not re.search(rf"MEMORY released {SMALL_ID}", text), "the live model was freed while listening"
+    after_lines = re.findall(r"^\[ *([\d.]+)\] (SENTENCE|LLM hy-mt2-7b-q4) ", text, re.M)
+    finished_after = [t for t, kind in after_lines if kind == "SENTENCE" and float(t) > released]
+    seven_after = [t for t, kind in after_lines if kind.startswith("LLM") and float(t) > released + 1]
+    assert finished_after, "no caption finished after the 7B was freed"
+    assert not seven_after, f"the 7B translated again at {seven_after[0]} s after it was freed"
+    size = os.path.getsize(os.path.join(MODELS, LARGE[1]))
+    assert peak - after >= 0.8 * size, \
+        f"resident memory {peak / 2 ** 30:.1f} → {after / 2 ** 30:.1f} GB; the 7B is {size / 2 ** 30:.1f} GB"
+    return (f"{peak / 2 ** 30:.1f} → {after / 2 ** 30:.1f} GB at {released:.0f} s, "
+            f"{len(finished_after)} captions finished after")
+
+
+def swapped_out():
+    """Bytes macOS has swapped out since boot."""
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+    return int(re.search(r"Swapouts:\s+(\d+)", out).group(1)) * 16384
+
+
+def pressure_level():
+    """macOS's kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical."""
+    return int(subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                              capture_output=True, text=True).stdout.strip() or 1)
+
+
+def test_memory_squeeze(work, args):
+    """memory_pressure fakes the signal; this takes memory from macOS until it really reports pressure, then gives the
+    app 5 s to free the 7B. On 2026-12-17 (macOS 15.8, M4, 24 GB) this caught the app's pressure DispatchSource never
+    firing while the level read 'warning' (a bare process with that source got nothing either), so the app now reads
+    the level itself. The same day the warning came 3 s before the first swap-out, or after 167 MB when memory went
+    faster."""
+    if not args.squeeze:
+        raise Skip("takes memory until macOS reports pressure: pass --squeeze")
+    pid, log, _ = listening_with_both_models(work, "memory-squeeze")
+    page = os.urandom(16384)  # every page different from a run of zeros: the compressor can't shrink it
+    held, start, limit = [], swapped_out(), 20 * 2 ** 30
+    try:
+        while pressure_level() == 1:
+            assert len(held) * 2 ** 28 < limit, "macOS reported no pressure with 20 GB taken"
+            held.append(bytearray(page) * (2 ** 28 // 16384))
+            time.sleep(0.1)
+        taken, warned = len(held) * 2 ** 28, time.time()
+        freed = wait_for(log, rf"MEMORY released {LARGE_ID} \(pressure\)", 5)
+        swapped = swapped_out() - start
+    finally:
+        held.clear()
+    text = open(log, encoding="utf-8").read()
+    quit_app()
+    assert freed, f"macOS reported pressure with {taken / 2 ** 30:.2f} GB taken, and 5 s later the 7B wasn't freed"
+    assert re.search(r"MEMORY pressure (warning|critical)", text), "the 7B was freed without a pressure report"
+    return (f"pressure with {taken / 2 ** 30:.2f} GB taken; 7B freed within {time.time() - warned:.0f} s; "
+            f"{swapped / 2 ** 20:.0f} MB swapped by then")
+
+
 def test_engine_llamacpp(work, args):
     return engine("llamaCpp", work, args)
 
@@ -779,13 +910,17 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("stall_capture", test_stall_capture), ("transcript", test_transcript),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
-         ("to_english_mlx", test_to_english_mlx), ("second_pass", test_second_pass), ("system_audio", test_system_audio), ("mic", test_mic)]
+         ("to_english_mlx", test_to_english_mlx), ("second_pass", test_second_pass),
+         ("memory_release", test_memory_release), ("memory_pressure", test_memory_pressure),
+         ("memory_squeeze", test_memory_squeeze),
+         ("system_audio", test_system_audio), ("mic", test_mic)]
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--only", action="append", choices=[n for n, _ in TESTS])
     p.add_argument("--speaker", action="store_true", help="allow the microphone test (plays speech out loud)")
+    p.add_argument("--squeeze", action="store_true", help="allow the real memory-pressure test (the Mac swaps briefly)")
     p.add_argument("--quick", action="store_true", help="fewer passages per engine (see above)")
     p.add_argument("--keep", metavar="DIR", help="keep logs here")
     args = p.parse_args()

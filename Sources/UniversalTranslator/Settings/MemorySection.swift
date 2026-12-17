@@ -13,6 +13,9 @@ struct MemorySection: View {
             MemoryGauge(estimate: estimate)
                 .padding(.vertical, 2)
             Note(Self.advice(estimate))
+            if let paused = Self.pausedNote(LocalModelStore.shared.releasedForMemory) {
+                Note(paused)
+            }
         } header: {
             Text("Memory while listening")
         }
@@ -35,8 +38,13 @@ struct MemorySection: View {
         }
     }
 
+    /// Shown while the second pass is off because macOS ran short of memory.
+    static func pausedNote(_ released: LocalModel?) -> String? {
+        released.map { "The second pass is paused: macOS ran short of memory, so \($0.name) was freed. Live captions go on; the second pass comes back the next time you start listening." }
+    }
+
     static func advice(_ estimate: MemoryEstimate) -> String {
-        let base = "Estimated from the sizes of the models these choices load; Activity Monitor shows within about 20 % of it. Apple's engines and LM Studio run outside the app and aren't counted."
+        let base = "Estimated from the sizes of the models these choices load; Activity Monitor's Real Memory column shows within about 20 % of it (its Memory column leaves the models out). Apple's engines and LM Studio run outside the app and aren't counted. The models are freed \(IdleRelease.delayDescription) after you stop listening, and the second pass is dropped if macOS runs short of memory."
         switch estimate.level {
         case .comfortable:
             return "Plenty is left for a meeting app and a browser. " + base

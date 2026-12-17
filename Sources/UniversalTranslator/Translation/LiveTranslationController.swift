@@ -186,6 +186,28 @@ final class LiveTranslationController {
         pumpRevisions()
     }
 
+    /// Drops the second pass (macOS is short of memory): queued and running revisions are abandoned, live captions
+    /// go on. Returns its on-device model for the caller to free, unless the live translator uses it too.
+    func dropSecondPass() -> LocalModel? {
+        guard let dropped = reviser else { return nil }
+        dropped.cancelInFlight()
+        reviser = nil
+        revisionToken += 1
+        revising = nil
+        revisionQueue = []
+        finalSources = [:]
+        DebugLog.write("REVISE off: memory pressure")
+        return ModelRelease.freeableSecondPass(reviser: (dropped as? LocalLLMTranslator)?.localModel,
+                                               live: (live as? LocalLLMTranslator)?.localModel)
+    }
+
+    /// Lets go of the translators, and the models they hold, while not listening (`configure()` makes new ones).
+    func releaseTranslators() {
+        live = PassthroughTranslator()
+        reviser = nil
+        reset()
+    }
+
     /// True while a final request is outstanding or queued (used to drain on stop).
     var isBusy: Bool { inFlight != nil }
 

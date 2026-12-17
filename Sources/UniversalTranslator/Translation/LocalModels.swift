@@ -477,6 +477,29 @@ final class LocalModelStore: NeuralSpeechRendering {
         runners = [:]
     }
 
+    /// The translation models currently in memory.
+    var loadedTranslationModels: [LocalModel] { LocalModel.catalog.filter { runners[$0.id] != nil } }
+    /// The second-pass model freed because macOS ran short of memory (shown in Settings until it loads again).
+    private(set) var releasedForMemory: LocalModel?
+
+    /// Frees one translation model's memory; it loads again on next use. llama.cpp waits for a running completion
+    /// and freeing has once taken over 10 s (at quit), so it's done off the main thread.
+    func unload(_ model: LocalModel, reason: String) {
+        guard let runner = runners.removeValue(forKey: model.id) else { return }
+        if reason == "pressure" { releasedForMemory = model }
+        DebugLog.write("MEMORY released \(model.id) (\(reason))")
+        log.info("Released \(model.name, privacy: .public) (\(reason, privacy: .public))")
+        Task.detached(priority: .utility) { runner.close() }
+    }
+
+    /// Frees every translation model (the speech models stay: Nemotron's Core ML load is slow, see NemotronPreloader).
+    func unloadTranslationModels(reason: String) {
+        loadedTranslationModels.forEach { unload($0, reason: reason) }
+    }
+
+    /// Test hook: puts a runner in memory as if `model` had been loaded.
+    func adopt(_ runner: any CompletionRunner, for model: LocalModel) { runners[model.id] = runner }
+
     func delete(_ model: LocalModel) {
         if model == .supertonic3 { voiceRenderer = nil }
         runners[model.id]?.close()
@@ -501,6 +524,8 @@ final class LocalModelStore: NeuralSpeechRendering {
             }
         }.value
         log.info("Loaded \(model.name, privacy: .public) in \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s")
+        DebugLog.write("MEMORY loaded \(model.id)")
+        if releasedForMemory == model { releasedForMemory = nil }
         runners[model.id] = runner
         return runner
     }
@@ -598,4 +623,7 @@ final class LocalLLMTranslator: SentenceTranslator {
     func cancelInFlight() {
         runner?.cancel()
     }
+
+    /// The on-device model this translator runs on.
+    var localModel: LocalModel { model }
 }

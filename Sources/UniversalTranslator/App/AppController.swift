@@ -46,6 +46,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             for delay in (ProcessInfo.processInfo.environment["UT_PAUSE_AT"] ?? "").split(separator: ",").compactMap({ Double($0) }) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.controller.togglePause() }
             }
+            // Test hook: stops listening this many seconds after launch.
+            if let delay = ProcessInfo.processInfo.environment["UT_STOP_AT"].flatMap(Double.init) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.controller.stop() }
+            }
         } else if !settings.settings.hasCompletedFirstRun {
             settings.settings.hasCompletedFirstRun = true
             openSettings()
