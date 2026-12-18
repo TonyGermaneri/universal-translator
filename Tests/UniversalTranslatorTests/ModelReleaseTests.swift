@@ -37,43 +37,89 @@ private final class FakeRunner: CompletionRunner {
         #expect(ModelRelease.freeableSecondPass(reviser: .hyMT2Large, live: nil) == .hyMT2Large)
     }
 
-    @Test func modelsAreFreedAfterTheDelayOnceListeningStops() async throws {
+    /// Delays the tests end themselves, oldest first. Timed sleeps (a 100 ms delay checked at 60 ms) failed on a
+    /// loaded CI runner (2026-12-18), where the suite took 6 s.
+    @MainActor private final class ManualWait {
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        private(set) var asked: [Duration] = []
+        var count: Int { waiting.count }
+        func wait(_ delay: Duration) async {
+            asked.append(delay)
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        /// Ends the oldest delay still running.
+        func endOldest() {
+            guard !waiting.isEmpty else {
+                Issue.record("no delay was running to end")
+                return
+            }
+            waiting.removeFirst().resume()
+        }
+    }
+
+    /// Lets the scheduled tasks run until `condition` holds (no clock involved).
+    private func settle(_ condition: () -> Bool) async {
+        for _ in 0..<10_000 where !condition() { await Task.yield() }
+    }
+
+    @Test func modelsAreFreedOnceTheDelayEnds() async {
         var released = 0
-        let idle = IdleRelease(delay: .milliseconds(100)) { released += 1 }
+        let clock = ManualWait()
+        let idle = IdleRelease(delay: .seconds(90), wait: clock.wait) { released += 1 }
         idle.listeningStopped()
         #expect(idle.isScheduled)
-        try await Task.sleep(for: .milliseconds(30))
+        await settle { clock.count == 1 }
+        #expect(clock.asked == [.seconds(90)], "the release didn't wait for its delay")
         #expect(released == 0, "freed before the delay")
-        try await Task.sleep(for: .milliseconds(250))
+        clock.endOldest()
+        await settle { released == 1 }
         #expect(released == 1)
         #expect(!idle.isScheduled)
     }
 
-    @Test func startingAgainWithinTheDelayKeepsTheModels() async throws {
+    @Test func startingAgainWithinTheDelayKeepsTheModels() async {
         var released = 0
-        let idle = IdleRelease(delay: .milliseconds(100)) { released += 1 }
+        let clock = ManualWait()
+        let idle = IdleRelease(delay: .seconds(90), wait: clock.wait) { released += 1 }
         idle.listeningStopped()
-        try await Task.sleep(for: .milliseconds(30))
+        await settle { clock.count == 1 }
         idle.listeningStarted()
-        try await Task.sleep(for: .milliseconds(250))
-        #expect(released == 0)
+        clock.endOldest()
+        await settle { !idle.isScheduled && released > 0 }
+        #expect(released == 0, "a Start within the delay didn't keep the models")
         // Stop, start, stop: the delay counts from the last stop, and frees once.
         idle.listeningStopped()
-        try await Task.sleep(for: .milliseconds(60))
+        await settle { clock.count == 1 }
         idle.listeningStarted()
         idle.listeningStopped()
-        try await Task.sleep(for: .milliseconds(60))
+        await settle { clock.count == 2 }
+        clock.endOldest() // the first stop's delay
+        await settle { released > 0 }
         #expect(released == 0, "the delay didn't restart at the last stop")
-        try await Task.sleep(for: .milliseconds(250))
+        clock.endOldest()
+        await settle { released == 1 }
         #expect(released == 1)
         // Stopped again with no start between (a start that failed): the delay restarts too.
         idle.listeningStopped()
-        try await Task.sleep(for: .milliseconds(60))
+        await settle { clock.count == 1 }
         idle.listeningStopped()
-        try await Task.sleep(for: .milliseconds(60))
+        await settle { clock.count == 2 }
+        clock.endOldest()
+        await settle { released > 1 }
         #expect(released == 1, "the delay didn't restart at the second stop")
-        try await Task.sleep(for: .milliseconds(250))
+        clock.endOldest()
+        await settle { released == 2 }
         #expect(released == 2)
+    }
+
+    /// The app's own wait really waits (with a short delay; only "eventually" is timed, so a slow runner can't fail it).
+    @Test func theRealWaitFreesAfterItsDelay() async {
+        var released = 0
+        let idle = IdleRelease(delay: .milliseconds(50)) { released += 1 }
+        idle.listeningStopped()
+        #expect(released == 0)
+        for _ in 0..<500 where released == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        #expect(released == 1)
     }
 
     @Test func theDefaultDelayIsNinetySeconds() {
@@ -137,7 +183,8 @@ private final class FakeRunner: CompletionRunner {
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<100 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        // Up to 10 s: a loaded CI runner is slow, and the check returns as soon as it holds.
+        for _ in 0..<1000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
         #expect(condition())
     }
 }

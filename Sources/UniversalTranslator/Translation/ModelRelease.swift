@@ -56,10 +56,15 @@ final class IdleRelease {
 
     let delay: Duration
     private let release: @MainActor () -> Void
+    /// Waits out the delay. Tests pass one they end themselves: timed sleeps failed on a loaded CI runner.
+    private let wait: @MainActor (Duration) async -> Void
     private var pending: Task<Void, Never>?
 
-    init(delay: Duration = IdleRelease.configuredDelay, release: @escaping @MainActor () -> Void) {
+    init(delay: Duration = IdleRelease.configuredDelay,
+         wait: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) },
+         release: @escaping @MainActor () -> Void) {
         self.delay = delay
+        self.wait = wait
         self.release = release
     }
 
@@ -67,8 +72,8 @@ final class IdleRelease {
 
     func listeningStopped() {
         pending?.cancel()
-        pending = Task { [delay] in
-            try? await Task.sleep(for: delay)
+        pending = Task { [delay, wait] in
+            await wait(delay)
             guard !Task.isCancelled else { return }
             pending = nil
             release()
