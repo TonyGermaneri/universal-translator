@@ -25,7 +25,8 @@ public enum LlamaError: LocalizedError {
 /// Consecutive prompts in simultaneous translation share most of their text (instructions, context and
 /// the sentence so far), so each call only processes the tokens after the longest common prefix with the
 /// previous call. Decoding is greedy, which keeps re-translations stable. All llama.cpp calls run on one
-/// serial queue; `cancel()` can be called from anywhere and stops generation at the next token.
+/// serial queue; `cancel()` can be called from anywhere and stops the running completion (between prompt batches or
+/// at its next token) and every completion still waiting for the queue (`CancelGate`).
 public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
     private let queue: DispatchQueue
     private let model: OpaquePointer
@@ -36,7 +37,7 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
     public let contextLength: Int
     /// Tokens currently held in the KV cache (sequence 0), in order.
     private var cached: [llama_token] = []
-    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    private let gate = CancelGate()
     private var isClosed = false
 
     private static let backend: Void = { llama_backend_init() }()
@@ -87,9 +88,10 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
         llama_model_free(model)
     }
 
-    /// Stops the running completion at its next token (it returns what it has so far).
+    /// Stops the running completion (it returns what it has so far) and every completion still queued (they return
+    /// nothing). Completions asked for afterwards run normally.
     public func cancel() {
-        cancelled.withLock { $0 = true }
+        gate.cancel()
     }
 
     /// Token IDs of `text` (special tokens parsed), for comparing tokenizers.
@@ -100,15 +102,9 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
     /// See `CompletionRunner.complete`.
     public func complete(prompt: String, maxTokens: Int, draft: String? = nil, healPrefix: Bool = false,
                          stop: [String] = []) async throws -> LocalCompletion {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    continuation.resume(returning: try self.run(prompt: prompt, maxTokens: maxTokens, draft: draft,
-                                                                heal: healPrefix, stop: stop))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
+        try await gate.run(on: queue) { isCancelled in
+            try self.run(prompt: prompt, maxTokens: maxTokens, draft: draft, heal: healPrefix, stop: stop,
+                         isCancelled: isCancelled)
         }
     }
 
@@ -117,10 +113,12 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
     /// Bias toward the draft (see `Decoding.keepsDraft`).
     public var draftBias: Float = Decoding.draftBias
 
-    private func run(prompt: String, maxTokens: Int, draft: String?, heal: Bool, stop: [String] = []) throws -> LocalCompletion {
+    private func run(prompt: String, maxTokens: Int, draft: String?, heal: Bool, stop: [String] = [],
+                     isCancelled: () -> Bool) throws -> LocalCompletion {
         let stops = stop.map { Array($0.utf8) }.filter { !$0.isEmpty }
         guard !isClosed else { throw LlamaError.contextFailed }
-        cancelled.withLock { $0 = false }
+        // Cancelled while it waited for the queue: don't touch the GPU at all.
+        if isCancelled() { return .cancelled }
         var tokens = try tokenize(prompt)
         // Token healing: back off the last token of the forced prefix and constrain the first new token.
         var healText: [UInt8] = []
@@ -144,6 +142,11 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
         let promptStart = DispatchTime.now()
         var index = common
         while index < tokens.count {
+            // Between batches, a cancel stops here; the cache keeps what was decoded, for the retry to reuse.
+            if index > common, isCancelled() {
+                cached.append(contentsOf: tokens[common..<index])
+                return .cancelled
+            }
             let count = min(batchSize, tokens.count - index)
             let rc = tokens.withUnsafeMutableBufferPointer { buffer in
                 llama_decode(context, llama_batch_get_one(buffer.baseAddress! + index, Int32(count)))
@@ -175,7 +178,7 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
             draftText = String(bytes: healText, encoding: .utf8).map { $0 + (draft ?? "") }
         }
         var constrainedFirst = constraint != nil
-        if let draftText, !draftText.isEmpty, let draftTokens = try? tokenize(draftText), !draftTokens.isEmpty {
+        if !isCancelled(), let draftText, !draftText.isEmpty, let draftTokens = try? tokenize(draftText), !draftTokens.isEmpty {
             let result = try verify(Array(draftTokens.prefix(maxTokens)), constraint: constraint, utf8: utf8)
             accepted = result.accepted.count
             for token in result.accepted {
@@ -186,7 +189,7 @@ public final class LlamaRunner: CompletionRunner, @unchecked Sendable {
             next = result.next
             constrainedFirst = false // verify() applied the constraint to the first position
         }
-        while generated < maxTokens, !cancelled.withLock({ $0 }) {
+        while generated < maxTokens, !isCancelled() {
             var token: llama_token
             if let chosen = next {
                 token = chosen

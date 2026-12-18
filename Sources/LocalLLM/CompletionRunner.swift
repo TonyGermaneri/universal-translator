@@ -20,6 +20,10 @@ public struct LocalCompletion: Sendable {
         self.generationMilliseconds = generationMilliseconds
         self.draftTokensAccepted = draftTokensAccepted
     }
+
+    /// A completion cancelled before it produced anything (see `CancelGate`).
+    public static let cancelled = LocalCompletion(text: "", promptTokensProcessed: 0, generatedTokens: 0,
+                                                  promptMilliseconds: 0, generationMilliseconds: 0)
 }
 
 /// A loaded on-device model that completes raw prompts: llama.cpp (`LlamaRunner`) or MLX (`MLXRunner`).
