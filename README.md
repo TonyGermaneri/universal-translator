@@ -285,6 +285,10 @@ Debug hooks (environment variables):
 | `UT_DEBUG_LOG` | Logs recognizer results, turn decisions, live/final translations, per-utterance metrics (JSON), revisions and LLM timings |
 | `UT_OPEN=settings\|transcript`, `UT_SETTINGS_SECTION` | Opens a window at launch (for screenshots) |
 | `UT_PAUSE_AT=9,14` | Toggles pause at these seconds after launch |
+| `UT_STOP_AT=<seconds>` | Stops listening this long after launch |
+| `UT_IDLE_RELEASE=<seconds>` | Frees the translation models this long after listening stops (default 90) |
+| `UT_MEMORY_PRESSURE_AT=<seconds>[:warning\|critical]` | Reports memory pressure this long after launch, as macOS would, and keeps it for the rest of the run (logs `MEMORY pressure`, `MEMORY released <model> (pressure)`) |
+| `UT_TRANSLATION_AT=<seconds>:<live>,<second pass>[;…]` | Changes the live translator and second pass at these seconds after launch, as Settings would (e.g. `25:none,localLLMLarge`; logs `MEMORY released <model> (unused)`) |
 | `UT_TAP_PID` | Captures (and mutes) one process instead of the selected source |
 | `UT_MODELS_DIR` | Uses this folder for models |
 | `UT_IMPORT_MODEL=<model id>=<path>` | Imports a hand-downloaded model at launch (logs `IMPORT <id> ok\|failed`) |
