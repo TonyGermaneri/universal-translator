@@ -43,7 +43,7 @@ public final class MLXRunner: CompletionRunner, @unchecked Sendable {
     /// generating one ends the completion.
     private let special: [Bool]
     public let contextLength: Int
-    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    private let gate = CancelGate()
     /// Bias toward the draft (see `Decoding.keepsDraft`).
     public var draftBias: Float = Decoding.draftBias
     /// Prompt tokens evaluated per forward pass.
@@ -95,8 +95,9 @@ public final class MLXRunner: CompletionRunner, @unchecked Sendable {
         Memory.clearCache()
     }
 
+    /// Stops the running completion and every completion still queued (see `CancelGate`).
     public func cancel() {
-        cancelled.withLock { $0 = true }
+        gate.cancel()
     }
 
     /// Token IDs of `text` (special tokens parsed), for comparing tokenizers.
@@ -106,22 +107,21 @@ public final class MLXRunner: CompletionRunner, @unchecked Sendable {
 
     public func complete(prompt: String, maxTokens: Int, draft: String? = nil, healPrefix: Bool = false,
                          stop: [String] = []) async throws -> LocalCompletion {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                continuation.resume(with: Result {
-                    try Stream.withNewDefaultStream(device: .gpu) {
-                        try self.run(prompt: prompt, maxTokens: maxTokens, draft: draft, heal: healPrefix, stop: stop)
-                    }
-                })
+        try await gate.run(on: queue) { isCancelled in
+            try Stream.withNewDefaultStream(device: .gpu) {
+                try self.run(prompt: prompt, maxTokens: maxTokens, draft: draft, heal: healPrefix, stop: stop,
+                             isCancelled: isCancelled)
             }
         }
     }
 
     // MARK: - Internals (queue only)
 
-    private func run(prompt: String, maxTokens: Int, draft: String?, heal: Bool, stop: [String]) throws -> LocalCompletion {
+    private func run(prompt: String, maxTokens: Int, draft: String?, heal: Bool, stop: [String],
+                     isCancelled: () -> Bool) throws -> LocalCompletion {
         guard let model else { throw MLXRunnerError.closed }
-        cancelled.withLock { $0 = false }
+        // Cancelled while it waited for the queue: don't touch the GPU at all.
+        if isCancelled() { return .cancelled }
         let stops = stop.map { Array($0.utf8) }.filter { !$0.isEmpty }
         var tokens = tokenizer.encode(prompt)
         // Token healing: back off the last token of the forced prefix and constrain the first new token.
@@ -176,7 +176,7 @@ public final class MLXRunner: CompletionRunner, @unchecked Sendable {
 
         // The next token as a GPU value, read back one step later.
         var pending = next.map { MLXArray(Int32($0)) } ?? argMax(row)
-        while generated < maxTokens, !cancelled.withLock({ $0 }) {
+        while generated < maxTokens, !isCancelled() {
             let nextRow = step(pending, model: model)
             let nextPending = argMax(nextRow)
             asyncEval(nextPending, nextRow)
