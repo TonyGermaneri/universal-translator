@@ -23,9 +23,11 @@ struct TwoWayPair: Equatable, Sendable {
     /// Which side "I speak" is: the settings' own direction, the one the glossary applies to.
     var spokenSide: Side
 
-    /// The languages paired with English. Chinese and Korean join once their mixed-speech measurement passes; until
-    /// then test hook `UT_TWO_WAY_LANGUAGES` (e.g. "zh,ko", scripts/evaluate.py `--offer`) adds them to measure.
-    static let offeredLanguages = Set(["ja"]).union(
+    /// The languages paired with English: those whose mixed-speech measurement passed (2026-12-23, tier3 two_way).
+    /// Chinese isn't yet: mainland CER 4.5 % (an English turn swallowed the start of the Chinese after it), and English
+    /// translated into Traditional Chinese scored chrF 13. Test hook `UT_TWO_WAY_LANGUAGES` (e.g. "zh",
+    /// scripts/evaluate.py `--offer`) adds languages to measure.
+    static let offeredLanguages = Set(["ja", "ko"]).union(
         (ProcessInfo.processInfo.environment["UT_TWO_WAY_LANGUAGES"] ?? "").split(separator: ",").map(String.init))
 
     /// The pair for these settings' languages, or nil when two-way doesn't offer them.

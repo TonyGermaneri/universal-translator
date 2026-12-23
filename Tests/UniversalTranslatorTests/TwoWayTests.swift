@@ -23,8 +23,10 @@ import Testing
         #expect(fromEnglish == TwoWayPair(englishLocale: "en-GB", otherLocale: "ja-JP", englishLanguage: "en",
                                           otherLanguage: "ja", spokenSide: .english))
         #expect(fromEnglish.title == "English ⇄ Japanese" && fromJapanese.title == "Japanese ⇄ English")
+        #expect(TwoWayPair.of(source: "ko-KR", target: "en")?.otherLanguage == "ko")
+        #expect(TwoWayPair.of(source: "en-US", target: "ko")?.otherLocale == "ko-KR")
         for (source, target) in [("fr-FR", "en"), ("en-US", "fr"), ("ja-JP", "ko"), ("ja-JP", "ja"), ("en-US", "en"),
-                                 ("zh-CN", "en"), ("en-US", "ko")] {
+                                 ("zh-CN", "en"), ("en-US", "zh-Hant"), ("zh-TW", "en")] {
             #expect(TwoWayPair.of(source: source, target: target) == nil, "\(source) → \(target)")
         }
     }
@@ -130,7 +132,7 @@ import Testing
     }
 
     @Test func theNoteSaysWhatTwoWayDoesAndWhenItCant() {
-        #expect(TwoWayPair.note(for: settings("ja-JP", "en", twoWay: false)).contains("English with Japanese"))
+        #expect(TwoWayPair.note(for: settings("ja-JP", "en", twoWay: false)).contains("English with Japanese, Korean"))
         let on = TwoWayPair.note(for: settings("ja-JP", "en"))
         #expect(on.contains("Japanese speech is translated into English and English speech into Japanese"))
         let off = TwoWayPair.note(for: settings("fr-FR", "en"))

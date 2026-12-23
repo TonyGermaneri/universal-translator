@@ -10,7 +10,7 @@ checks behind the macOS 15 port and the Dock icon.
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
   mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
-  two_way          two-way captions (the setting, Japanese ⇄ English): Japanese and English alternating, each part
+  two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
                    heard in its own language, each language's sentences captioned in the other (limits in TWO_WAY)
   engine_llamacpp  Nemotron + Silero VAD + Smart Turn + Hy-MT2 1.8B (llama.cpp), scripts/evaluate.py's passages
   engine_mlx       the same with Hy-MT2 1.8B on MLX
@@ -456,66 +456,79 @@ def test_mixed_scoring(work, args):
     return "script, split, matching and log line as expected"
 
 
-# Two-way captions, Japanese ⇄ English (evaluate.py --mixed --two-way: the passages' segments alternating between
-# Kyoko and Samantha, plus one-word replies; llama.cpp, Hy-MT2 1.8B, no second pass). The measurement behind the design
-# (2026-12-23, test hooks: auto prompt, reset every turn): language by script 37/42 parts (the misses one-word replies
-# that came out empty, and one turn the endpointer didn't split), Japanese CER 1.8 %, English WER 1.6 %, first caption
-# 4.6 s (ja → en) and 2.0 s (en → ja) after the speaker starts, as one-way. Through the setting (2026-12-23, all five
-# passages): 37/42, CER 2.0 %, WER 1.6 %; 25 sentences each way, ja → en chrF 61.8 and 4.3 s, en → ja 48.7 and 1.9 s
-# (chrF against the other language's passage text; it varies by about 4 between runs).
-TWO_WAY = {"script": 0.83, "cer": 0.04, "wer": 0.04, "wrong": 0.1,
-           # spoken language: (chrF floor of its captions in the other language, first-caption lag limit in ms)
-           "ja": (55, 6500), "en": (42, 3500)}
+# Two-way captions (evaluate.py --mixed --two-way: the passages' segments alternating between English (Samantha) and the
+# other language's voice, plus one-word replies in Japanese; llama.cpp, Hy-MT2 1.8B, no second pass). The measurement
+# behind the design (2026-12-23, test hooks: auto prompt, reset every turn): Japanese language by script 37/42 parts (the
+# misses one-word replies that came out empty, and one turn the endpointer didn't split), CER 1.8 %, English WER
+# 1.6 %, first caption 4.6 s (ja → en) and 2.0 s (en → ja) after the speaker starts, as one-way. Through the setting
+# (2026-12-23, all passages; chrF against the other language's passage text, varying by about 4 between runs):
+#   ja-JP  37/42, CER 2.0 %, WER 1.6 %; ja → en chrF 61.8 at 4.3 s, en → ja 48.7 at 1.9 s (25 sentences each)
+#   ko-KR  25/26, CER 3.4 %, WER 1.2 %; ko → en chrF 63.3 at 5.2 s (the monologue waits for the 16-word fallback,
+#          11 s, as one-way), en → ko 46.9 at 2.2 s
+# Not offered: zh-CN 26/26, CER 4.5 % (an English turn swallowed the start of the Chinese after it), zh → en 61.2,
+# en → zh 40.2; zh-TW en → zh chrF 13.3.
+TWO_WAY = {  # speech locale: limits; spoken language: (chrF floor of its captions in the other, first-caption lag ms)
+    "ja-JP": {"script": 0.83, "cer": 0.04, "wer": 0.04, "ja": (55, 6500), "en": (42, 3500)},
+    "ko-KR": {"script": 0.83, "cer": 0.06, "wer": 0.04, "ko": (56, 7500), "en": (40, 3500)},
+}
+TWO_WAY_WRONG = 0.1   # sentences captioned in their own language, or not at all
 
 
 def test_two_way(work, args):
-    """Japanese and English alternating through the app's two-way setting (no test hooks): Nemotron on its auto prompt
-    with a reset after every turn, each spoken part coming out in its own script, and each language's sentences
-    captioned in the other."""
+    """English and Japanese (and Korean) alternating through the app's two-way setting (no test hooks): Nemotron on
+    its auto prompt with a reset after every turn, each spoken part coming out in its own script, and each language's
+    sentences captioned in the other. --quick: Japanese only, the meeting and the one-word replies."""
     require_models(("Nemotron (all languages)", "nemotron-asr-multilingual-560ms"), *list(NEEDED.items())[1:],
                    LIVE["llamaCpp"])
-    logs = os.path.join(work, "two-way-ja")
-    passages = ["meeting", "short"] if args.quick else evaluate.mixed_names("ja-JP")
-    run_evaluate("llamaCpp", logs, passages, "--mixed", "--two-way", "--source", "ja-JP", "--target", "en")
-    totals, refs, directions = collections.Counter(), {"other": ([], []), "en": ([], [])}, collections.defaultdict(
-        lambda: collections.defaultdict(list))
-    for p in passages:
-        slept = os.path.join(logs, f"{p}.slept.txt")
-        assert not os.path.exists(slept), f"{p}: the Mac slept {open(slept).read().strip()} s during the passage: rerun it"
-        log = open(os.path.join(logs, f"{p}.log"), encoding="utf-8").read()
-        assert "ENDPOINT vad=silero turn=smart-turn" in log, f"{p}: not on Silero VAD + Smart Turn"
-        assert "TWOWAY Japanese ⇄ English" in log, f"{p}: two-way captions didn't start"
-        assert "NEMOTRON prompt auto reset=true defer=false" in log, f"{p}: Nemotron isn't on its auto prompt with a reset per turn"
-        timed = [tuple(t) for t in json.load(open(os.path.join(logs, f"{p}.timed.json"), encoding="utf-8"))]
-        scores = evaluate.mixed_scores(p, timed, evaluate.parse(log), "ja-JP")
-        totals.update(scores["totals"])
-        for key in ("other", "en"):
-            if key in scores:
-                refs[key][0].append(scores[key][0]), refs[key][1].append(scores[key][1])
-        for lang, d in scores["directions"].items():
-            for k, v in d.items():
-                directions[lang][k] += v if isinstance(v, list) else [v]
-    script = totals["script_ok"] / totals["parts"]
-    assert script >= TWO_WAY["script"], f"language by script {totals['script_ok']}/{totals['parts']} parts " \
-                                        f"(limit {TWO_WAY['script']:.0%})"
-    cer = evaluate.cer("ja-JP", "".join(refs["other"][0]), "".join(refs["other"][1]))[0]
-    wer = evaluate.wer(" ".join(refs["en"][0]), " ".join(refs["en"][1]))[0]
-    assert cer <= TWO_WAY["cer"], f"Japanese CER {cer:.1%} (limit {TWO_WAY['cer']:.0%})"
-    assert wer <= TWO_WAY["wer"], f"English WER {wer:.1%} (limit {TWO_WAY['wer']:.0%})"
-    results = [f"script {totals['script_ok']}/{totals['parts']}", f"ja CER {cer:.1%}", f"en WER {wer:.1%}"]
-    for lang, d in sorted(directions.items(), reverse=True):
-        into = "en" if lang == "ja" else "ja"
-        n, wrong = sum(d["sentences"]), sum(d["wrong"]) + sum(d["untranslated"])
-        assert n, f"no {lang} sentence finished"
-        assert wrong <= max(1, TWO_WAY["wrong"] * n), f"{lang} → {into}: {wrong} of {n} sentences not captioned in {into}"
-        floor, lag_limit = TWO_WAY[lang]
-        score = evaluate.chrf(" ".join(x for x in d["reference"] if x), " ".join(x for x in d["captions"] if x))
-        lag = sum(d["lags"]) / max(1, len(d["lags"]))
-        assert d["lags"], f"{lang} → {into}: no sentence has a speech start"
-        assert score >= floor, f"{lang} → {into}: chrF {score:.1f} (floor {floor})"
-        assert lag <= lag_limit, f"{lang} → {into}: first caption {lag / 1000:.1f} s after the speaker starts " \
-                                 f"(limit {lag_limit / 1000:.1f} s)"
-        results.append(f"{lang} → {into} {n} sentences chrF {score:.1f} lag {lag / 1000:.1f} s")
+    results = []
+    for locale, limits in TWO_WAY.items():
+        if args.quick and locale != "ja-JP":
+            continue
+        code, name = locale.split("-")[0], evaluate.LANGUAGE_NAMES[locale.split("-")[0]]
+        logs = os.path.join(work, f"two-way-{locale}")
+        passages = ["meeting", "short"] if args.quick else evaluate.mixed_names(locale)
+        run_evaluate("llamaCpp", logs, passages, "--mixed", "--two-way", "--source", locale, "--target", "en")
+        totals, refs, directions = collections.Counter(), {"other": ([], []), "en": ([], [])}, \
+            collections.defaultdict(lambda: collections.defaultdict(list))
+        for p in passages:
+            label = f"{locale} {p}"
+            slept = os.path.join(logs, f"{p}.slept.txt")
+            assert not os.path.exists(slept), f"{label}: the Mac slept {open(slept).read().strip()} s during the passage: rerun it"
+            log = open(os.path.join(logs, f"{p}.log"), encoding="utf-8").read()
+            assert "ENDPOINT vad=silero turn=smart-turn" in log, f"{label}: not on Silero VAD + Smart Turn"
+            assert f"TWOWAY {name} ⇄ English" in log, f"{label}: two-way captions didn't start"
+            assert "NEMOTRON prompt auto reset=true defer=false" in log, \
+                f"{label}: Nemotron isn't on its auto prompt with a reset per turn"
+            timed = [tuple(t) for t in json.load(open(os.path.join(logs, f"{p}.timed.json"), encoding="utf-8"))]
+            scores = evaluate.mixed_scores(p, timed, evaluate.parse(log), locale)
+            totals.update(scores["totals"])
+            for key in ("other", "en"):
+                if key in scores:
+                    refs[key][0].append(scores[key][0]), refs[key][1].append(scores[key][1])
+            for lang, d in scores["directions"].items():
+                for k, v in d.items():
+                    directions[lang][k] += v if isinstance(v, list) else [v]
+        script = totals["script_ok"] / totals["parts"]
+        assert script >= limits["script"], f"{locale}: language by script {totals['script_ok']}/{totals['parts']} " \
+                                           f"parts (limit {limits['script']:.0%})"
+        cer = evaluate.cer(locale, "".join(refs["other"][0]), "".join(refs["other"][1]))[0]
+        wer = evaluate.wer(" ".join(refs["en"][0]), " ".join(refs["en"][1]))[0]
+        assert cer <= limits["cer"], f"{locale}: {name} CER {cer:.1%} (limit {limits['cer']:.0%})"
+        assert wer <= limits["wer"], f"{locale}: English WER {wer:.1%} (limit {limits['wer']:.0%})"
+        results.append(f"{locale} script {totals['script_ok']}/{totals['parts']} CER {cer:.1%} WER {wer:.1%}")
+        for lang in (code, "en"):
+            d, into = directions[lang], "en" if lang == code else code
+            n, wrong = sum(d["sentences"]), sum(d["wrong"]) + sum(d["untranslated"])
+            assert n, f"{locale}: no {lang} sentence finished"
+            assert wrong <= max(1, TWO_WAY_WRONG * n), f"{lang} → {into}: {wrong} of {n} sentences not captioned in {into}"
+            floor, lag_limit = limits[lang]
+            score = evaluate.chrf(" ".join(x for x in d["reference"] if x), " ".join(x for x in d["captions"] if x))
+            assert d["lags"], f"{lang} → {into}: no sentence has a speech start"
+            lag = sum(d["lags"]) / len(d["lags"])
+            assert score >= floor, f"{lang} → {into}: chrF {score:.1f} (floor {floor})"
+            assert lag <= lag_limit, f"{lang} → {into}: first caption {lag / 1000:.1f} s after the speaker starts " \
+                                     f"(limit {lag_limit / 1000:.1f} s)"
+            results.append(f"{lang} → {into} {n} sentences chrF {score:.1f} lag {lag / 1000:.1f} s")
     return "; ".join(results)
 
 
@@ -529,7 +542,8 @@ def test_stall_capture(work, args):
     os.chmod(fake, 0o755)
     opts = argparse.Namespace(source="en-US", voice="Samantha", tail=9.0, keep_logs=os.path.join(work, "stuck"), target="ja",
                               live="localLLM", revision="off", engine="llamaCpp", stability=0.5, vad="silero", turn="on",
-                              recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic")
+                              recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic",
+                              live_model="hyMT2", prompt=None, turn_reset=False, two_way=False, offer=None)
     real = evaluate.APP
     evaluate.APP = fake
     try:
