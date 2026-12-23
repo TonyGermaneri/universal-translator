@@ -25,6 +25,13 @@ Synthesizes test passages with macOS `say`, plays each through the built app in 
 zh-TW (Meijia), ko-KR (Yuna). Every language has the same four passages; each serves as the reference translation for
 the others (the English ones for ja/zh/ko → en, the Japanese ones for en → ja).
 
+--prompt auto|<locale> runs the multilingual Nemotron with that language prompt (UT_NEMOTRON_PROMPT) instead of the
+speech locale's; --turn-reset restarts its stream after every turn (UT_NEMOTRON_TURN_RESET), so the language tag it
+writes once per stream is per turn. --mixed plays English (Samantha) and Japanese (Kyoko) in one file, alternating
+segment by segment (the passages' pauses split them; each is said in one language, then the other, as an interpreter
+would), plus "short" (one-word turns, English words inside Japanese), and reports per segment the language the
+turns came out in (their script, and the model's tag), Japanese CER and English WER: the two-way captions question.
+
 --script-only LLM_BENCH skips the app and the speech: it translates the scripts sentence by sentence and scores them,
 which separates the translation model's share of chrF from recognition and streaming.
 
@@ -153,15 +160,21 @@ def asleep_since(total, awake):
     return (time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - total) - (time.clock_gettime(time.CLOCK_UPTIME_RAW) - awake)
 
 
-def run_passage(name, text, args, workdir):
-    audio = os.path.join(workdir, f"{name}.aiff")
+def run_passage(name, text, args, workdir, audio=None):
+    """Plays `text` (or the prebuilt `audio`: then `text` is None and recognition isn't scored here) through the app."""
     log = os.path.join(workdir, f"{name}.log")
-    subprocess.run(["say", "-v", args.voice, "-r", "175", "-o", audio, text + " [[slnc 2500]]"], check=True)
+    if audio is None:
+        audio = os.path.join(workdir, f"{name}.aiff")
+        subprocess.run(["say", "-v", args.voice, "-r", "175", "-o", audio, text + " [[slnc 2500]]"], check=True)
     duration = float(re.search(r"estimated duration: ([\d.]+)", subprocess.run(
         ["afinfo", audio], capture_output=True, text=True).stdout).group(1))
     subprocess.run(["defaults", "delete", SUITE], capture_output=True)
     subprocess.run(["defaults", "import", SUITE, "-"], input=plistlib.dumps(defaults_for(args)), check=True)
     env = dict(os.environ, UT_DEFAULTS_SUITE=SUITE, UT_AUDIO_FILE=audio, UT_DEBUG_LOG=log, UT_AUTOSTART="1")
+    if args.prompt:
+        env["UT_NEMOTRON_PROMPT"] = args.prompt
+    if args.turn_reset:
+        env["UT_NEMOTRON_TURN_RESET"] = "1"
     proc = subprocess.Popen([APP], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # The app stopped logging well before the end (seen with llama.cpp, no crash): record what it's doing. While the
     # passage is being spoken the log never rests for long, so 5 s of quiet then is a stall; caught only at the end
@@ -223,6 +236,9 @@ def run_passage(name, text, args, workdir):
             if os.path.exists(kept):
                 subprocess.run(["cp", kept, args.keep_logs])
     r = parse(open(log, encoding="utf-8").read() if os.path.exists(log) else "")
+    if text is None:
+        r["recognition"], r["cer"] = (0.0, 0, "WER"), None
+        return r
     heard = " ".join(x.get("source", "") for x in r["sentences"])
     r["recognition"] = recognition_error(args.source, text, heard)
     r["cer"] = None if args.source.startswith("en") else cer(args.source, text, heard)
@@ -250,6 +266,8 @@ def parse(log):
     accepted = len(re.findall(r"\] REVISE .*accept\(", log))
     evaluated = len(re.findall(r"\] REVISE +\d+ms", log))
     turns = [(int(ms), reason) for ms, reason in re.findall(r"\] TURN end .*\(\+(\d+) ms\) p=\S+ (\w+)", log)]
+    # Nemotron's finished turns: where they lie in the audio, the stream's language tag, the text.
+    langs = [json.loads(m) for m in re.findall(r"\] NEMOTRON lang (\{.*\})$", log, re.M)]
     # A second-pass revision replaces its sentence's caption ("final": what the screen ends up showing).
     for s in sentences:
         s["final"] = s.get("translation", "")
@@ -260,7 +278,8 @@ def parse(log):
                 s["final"] = revised["translation"]
                 s["revisedAfterMs"] = int((float(t) - s["at"]) * 1000)
                 break
-    return {"live": live, "sentences": sentences, "revised": accepted, "reviewed": evaluated, "turns": turns}
+    return {"live": live, "sentences": sentences, "revised": accepted, "reviewed": evaluated, "turns": turns,
+            "langs": langs}
 
 
 ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
@@ -395,7 +414,155 @@ def summarize(name, r):
             (f" | chrF {chrf(*r['chrf']):.1f}" if r.get("chrf") else "") +
             (f" (first pass {chrf(*r['chrf_first']):.1f})" if r.get("chrf_first") and r["chrf_first"] != r["chrf"] else "") +
             (f" | memory {r['peakMemory'] / 2 ** 30:.1f} GB (estimate {r['memoryEstimate'] / 2 ** 30:.1f})"
-             if r.get("peakMemory") and r.get("memoryEstimate") else ""))
+             if r.get("peakMemory") and r.get("memoryEstimate") else "") +
+            (" | tags " + ", ".join(f"{t or 'none'} {n}" for t, n in collections.Counter(
+                x["tag"] for x in r["langs"]).most_common()) if r.get("langs") else ""))
+
+
+# --mixed: short turns between the passages' segments, and English words inside Japanese (as they're written in
+# Japanese meetings: Latin letters for product names and acronyms).
+SHORT = [("en", "So, can everyone see my screen?"), ("ja", "はい、見えます。"), ("en", "Great."),
+         ("ja", "ちょっと待ってください。"), ("en", "Yes."), ("ja", "はい。"), ("en", "Okay, thank you."),
+         ("ja", "そうですね。"), ("ja", "次のミーティングはZoomでやりましょう。"), ("en", "Sounds good."),
+         ("ja", "このPDFをSlackで送ってください。"), ("en", "Sure, I'll send it right after the call."),
+         ("ja", "CPUの使用率が高いですね。"), ("en", "Right."), ("ja", "わかりました。"), ("en", "No.")]
+# Which language each mixed passage starts in (then segment by segment: one language, the other, the next segment).
+MIXED_FIRST = {"meeting": "en", "technical": "ja", "questions": "en", "monologue": "en"}
+VOICES = {"en": "Samantha", "ja": "Kyoko"}
+SWITCH_PAUSE = 0.8   # seconds between one language and the other (an interpreter starting)
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff9f々〆ヶ]")
+
+
+def segments(text):
+    """A passage split at its [[slnc N]] pauses: [(text, pause after in seconds)]."""
+    parts = re.split(r"\[\[slnc (\d+)\]\]", text)
+    return [(parts[i].strip(), int(parts[i + 1]) / 1000 if i + 1 < len(parts) else 0) for i in range(0, len(parts), 2)
+            if parts[i].strip()]
+
+
+def mixed_script(name):
+    """[(language, text, pause after)] for a mixed passage."""
+    if name == "short":
+        return [(lang, text, 0.8) for lang, text in SHORT]
+    first = MIXED_FIRST[name]
+    second = "ja" if first == "en" else "en"
+    texts = {"en": segments(PASSAGES[name]), "ja": segments(JA[name])}
+    assert len(texts["en"]) == len(texts["ja"]), name
+    out = []
+    for (a, pause), (b, _) in zip(texts[first], texts[second]):
+        out += [(first, a, SWITCH_PAUSE), (second, b, max(pause, SWITCH_PAUSE))]
+    return out
+
+
+def build_mixed_audio(name, script, workdir):
+    """One WAV of the script, each part in its language's voice: (path, [(language, text, start s, end s)])."""
+    import wave
+    rate, frames, timed, t = 22050, [], [], 0.0
+    for i, (lang, text, pause) in enumerate(script):
+        part = os.path.join(workdir, f"{name}-{i}.wav")
+        subprocess.run(["say", "-v", VOICES[lang], "-r", "175", "--file-format=WAVE", f"--data-format=LEI16@{rate}",
+                        "-o", part, text], check=True)
+        with wave.open(part) as w:
+            assert w.getframerate() == rate and w.getnchannels() == 1 and w.getsampwidth() == 2, part
+            data = w.readframes(w.getnframes())
+        timed.append((lang, text, t, t + len(data) / 2 / rate))
+        frames.append(data + b"\0\0" * int(pause * rate))
+        t += len(data) / 2 / rate + int(pause * rate) / rate
+    frames.append(b"\0\0" * int(2.5 * rate))
+    audio = os.path.join(workdir, f"{name}.wav")
+    with wave.open(audio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(frames))
+    return audio, timed
+
+
+def script_language(text):
+    """The language a turn came out in, by its script: Japanese if its kana and kanji outnumber its Latin words; None
+    for a turn with neither (Nemotron finishes some turns with no text)."""
+    if not CJK.search(text) and not re.search(r"[A-Za-z]", text):
+        return None
+    return "ja" if len(CJK.findall(text)) >= max(1, len(re.findall(r"[A-Za-z]+", text))) else "en"
+
+
+def split_by_script(text):
+    """A turn's text as (Japanese, English): runs of kana/kanji (and the punctuation after them) to Japanese, Latin words
+    to English, digits to whichever comes next (3月 → Japanese, 200 milliseconds → English), else before."""
+    tokens = re.findall(r"\d+|[A-Za-z][A-Za-z']*|[^\sA-Za-z\d]+", text)
+    kinds = ["d" if t[0].isdigit() else "en" if t[0].isascii() and t[0].isalpha() else
+             "ja" if CJK.search(t) else "p" for t in tokens]
+    for i, k in enumerate(kinds):
+        if k == "d":
+            after = next((x for x in kinds[i + 1:] if x in ("en", "ja")), None)
+            before = next((x for x in reversed(kinds[:i]) if x in ("en", "ja")), None)
+            kinds[i] = after or before or "en"
+    ja = "".join(t for t, k in zip(tokens, kinds) if k == "ja" or (k == "p" and not t.isascii()))
+    en = " ".join(t for t, k in zip(tokens, kinds) if k == "en")
+    return ja, en
+
+
+def assign_turns(timed, turns):
+    """Each turn's index in `timed`: the part it overlaps most (turns start where the previous one ended, so they cover
+    the pause before them too); and whether it also overlapped a part in the other language by 0.3 s or more."""
+    out = []
+    for turn in turns:
+        overlaps = [max(0.0, min(turn["end"], end) - max(turn["start"], start)) for _, _, start, end in timed]
+        best = max(range(len(timed)), key=lambda i: overlaps[i])
+        spans = any(o >= 0.3 and timed[i][0] != timed[best][0] for i, o in enumerate(overlaps))
+        out.append((best, spans))
+    return out
+
+
+def run_mixed(args):
+    names = args.passage or list(MIXED_FIRST) + ["short"]
+    print(f"mixed: prompt={args.prompt or args.source} turn-reset={args.turn_reset} source={args.source} "
+          f"target={args.target} live={args.live} revision={args.revision}")
+    totals = collections.Counter()
+    ja_refs, ja_hyps, en_refs, en_hyps = [], [], [], []
+    with tempfile.TemporaryDirectory() as workdir:
+        for name in names:
+            script = mixed_script(name)
+            audio, timed = build_mixed_audio(name, script, workdir)
+            r = run_passage(name, None, args, workdir, audio=audio)
+            turns = r["langs"]
+            placed = assign_turns(timed, turns) if turns and timed else []
+            print(f"\n{name}: {len(timed)} parts, {len(turns)} turns"
+                  + (f" (first turn {turns[0]['start']:.2f}-{turns[0]['end']:.2f} s, first part "
+                     f"{timed[0][2]:.2f}-{timed[0][3]:.2f} s)" if turns else ""))
+            by_part = collections.defaultdict(list)
+            for turn, (i, spans) in zip(turns, placed):
+                by_part[i].append((turn, spans))
+            for i, (lang, text, start, end) in enumerate(timed):
+                got = [(t, s) for t, s in by_part.get(i, []) if script_language(t["text"])]
+                scripts = {script_language(t["text"]) for t, _ in got}
+                tags = {(t["tag"] or "none")[:2] for t, _ in got}
+                script_ok = bool(got) and scripts == {lang}
+                tag_ok = bool(got) and tags == {lang}
+                spans = any(s for _, s in got)
+                totals.update(parts=1, script_ok=script_ok, tag_ok=tag_ok, spans=spans, missed=not got)
+                if len(text) <= 25 or name == "short":
+                    totals.update(short=1, short_script_ok=script_ok, short_tag_ok=tag_ok)
+                heard = " / ".join(t["text"] for t, _ in got) or "(nothing)"
+                mark = "ok " if script_ok else "BAD"
+                print(f"  {mark} {lang} {start:6.2f}-{end:6.2f} script {','.join(sorted(scripts)) or '-'} tag "
+                      f"{','.join(sorted(tags)) or '-'}{' spans a switch' if spans else ''} | {text} → {heard}")
+            if name != "short":
+                ja_heard, en_heard = zip(*(split_by_script(t["text"]) for t in turns)) if turns else ((), ())
+                ja_ref = "".join(t for l, t, _, _ in timed if l == "ja")
+                en_ref = " ".join(t for l, t, _, _ in timed if l == "en")
+                ja_refs.append(ja_ref), ja_hyps.append("".join(ja_heard))
+                en_refs.append(en_ref), en_hyps.append(" ".join(en_heard))
+                print(f"  ja CER {cer('ja-JP', ja_ref, ''.join(ja_heard))[0]:.1%} | en WER "
+                      f"{wer(en_ref, ' '.join(en_heard))[0]:.1%}")
+    n, s = totals["parts"], totals["short"]
+    print(f"\noverall: language by script {totals['script_ok']}/{n}, by tag {totals['tag_ok']}/{n}; short parts "
+          f"{totals['short_script_ok']}/{s} by script, {totals['short_tag_ok']}/{s} by tag; {totals['spans']} parts share a "
+          f"turn with the other language; {totals['missed']} heard nothing")
+    if ja_refs:
+        print(f"overall: ja CER {cer('ja-JP', ''.join(ja_refs), ''.join(ja_hyps))[0]:.1%} | en WER "
+              f"{wer(' '.join(en_refs), ' '.join(en_hyps))[0]:.1%}")
+    subprocess.run(["defaults", "delete", SUITE], capture_output=True)
 
 
 MODELS = os.path.expanduser("~/Library/Application Support/Universal Translator/Models")
@@ -442,11 +609,16 @@ def main():
     p.add_argument("--lmstudio-model", default="")
     p.add_argument("--lmstudio-template", default="automatic")
     p.add_argument("--turn", choices=["on", "off"], default="on")
-    p.add_argument("--passage", choices=sorted(PASSAGES), action="append")
+    p.add_argument("--passage", choices=sorted(PASSAGES) + ["short"], action="append", help="\"short\": --mixed only")
     p.add_argument("--tail", type=float, default=5.0, help="seconds to keep running after the audio ends")
     p.add_argument("--keep-logs", metavar="DIR", help="copy each passage's debug log here")
     p.add_argument("--script-only", metavar="LLM_BENCH", help="no app, no speech: translate the scripts with this "
                    "llm-bench binary (swift build --product llm-bench) and score them")
+    p.add_argument("--prompt", help="Nemotron's language prompt instead of the speech locale's (\"auto\" or a locale); "
+                   "runs the multilingual model")
+    p.add_argument("--turn-reset", action="store_true", help="restart Nemotron's stream after every turn (a language "
+                   "tag per turn)")
+    p.add_argument("--mixed", action="store_true", help="English and Japanese alternating in one file (see above)")
     p.add_argument("--script-model", metavar="PATH", help="with --script-only: this model instead of Hy-MT2 1.8B "
                    "(e.g. the 7B second-pass model's .gguf)")
     args = p.parse_args()
@@ -457,8 +629,11 @@ def main():
     if not os.path.exists(APP):
         sys.exit("Build the app first: scripts/build-app.sh")
     subprocess.run(["pkill", "-x", "UniversalTranslator"], capture_output=True)
+    if args.mixed:
+        return run_mixed(args)
     names = args.passage or list(PASSAGES)
-    print(f"source={args.source} voice={args.voice} target={args.target} live={args.live} live_model={args.live_model} revision={args.revision} engine={args.engine} stability={args.stability} "
+    print(f"source={args.source} voice={args.voice} target={args.target} prompt={args.prompt or '-'} "
+          f"turn-reset={args.turn_reset} live={args.live} live_model={args.live_model} revision={args.revision} engine={args.engine} stability={args.stability} "
           f"vad={args.vad} turn={args.turn} recognizer={args.recognizer}")
     all_live, all_sentences, all_turns, revised, reviewed = [], [], [], 0, 0
     errors, ref_units, char_errors, ref_chars, references, translations, first = 0.0, 0, 0.0, 0, [], [], []

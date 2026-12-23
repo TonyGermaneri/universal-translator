@@ -199,8 +199,14 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         localName: "nemotron-asr-multilingual-560ms", bytes: 663_797_881
     )
 
+    /// Test hook (`UT_NEMOTRON_PROMPT`, scripts/evaluate.py `--prompt`): the language prompt Nemotron is given
+    /// instead of the speech locale's, "auto" or a locale; it always runs the multilingual model, as two-way captions
+    /// would (one model for both languages).
+    static let nemotronPromptOverride = ProcessInfo.processInfo.environment["UT_NEMOTRON_PROMPT"].flatMap { $0.isEmpty ? nil : $0 }
+
     /// The Nemotron build for a speech locale.
-    static func nemotron(for locale: String) -> LocalModel {
+    static func nemotron(for locale: String, promptOverride: String? = nemotronPromptOverride) -> LocalModel {
+        if promptOverride != nil { return nemotronMultilingual }
         let code = Locale(identifier: locale).language.languageCode?.identifier ?? locale
         return ["en", "es", "fr", "de", "it", "pt"].contains(code) ? nemotronLatin : nemotronMultilingual
     }

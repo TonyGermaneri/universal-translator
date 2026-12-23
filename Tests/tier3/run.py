@@ -9,6 +9,7 @@ checks behind the macOS 15 port and the Dock icon.
   overlay_grip     hovering over the captions shows the move grip; it leaves with the pointer; none when locked
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
+  mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
   engine_llamacpp  Nemotron + Silero VAD + Smart Turn + Hy-MT2 1.8B (llama.cpp), scripts/evaluate.py's passages
   engine_mlx       the same with Hy-MT2 1.8B on MLX
   to_english_llamacpp  Japanese, Chinese and Korean speech (Kyoko, Tingting, Meijia, Yuna) to English captions on llama.cpp:
@@ -420,6 +421,36 @@ def test_translation_settings(work, args):
         changed = {k: (v, stored.get(k)) for k, v in translation.items() if stored.get(k) != v}
         assert not changed, f"{name}: opening the page changed saved settings {changed}"
     return f"{len(cases)} saved settings shown as what they load, none changed"
+
+
+def test_mixed_scoring(work, args):
+    """evaluate.py --mixed's scoring, on a made-up log (no app): which language a turn came out in, the split of a
+    turn's text into Japanese and English, and the turn each spoken part is matched to by time. Checked to fail with
+    digits always sent to English, and with turns matched by start time only."""
+    e = evaluate
+    for name in list(e.MIXED_FIRST) + ["short"]:
+        script = e.mixed_script(name)
+        if {l for l, _, _ in script} != {"en", "ja"} or any(not t for _, t, _ in script):
+            raise AssertionError(f"{name}: the mixed script isn't both languages")
+    for text, lang in [("はい。", "ja"), ("Yes.", "en"), ("次のミーティングはZoomでやりましょう。", "ja"),
+                       ("CPUの使用率が高いですね。", "ja"), ("OK.", "en"), ("Sure, I'll send it.", "en"),
+                       ("", None), (" 。", None)]:
+        if e.script_language(text) != lang:
+            raise AssertionError(f"{text!r} read as {e.script_language(text)}, not {lang}")
+    ja, en = e.split_by_script("3月の出荷です。 We cut it to 200 milliseconds.")
+    if ja != "3月の出荷です。" or en != "We cut it to 200 milliseconds":
+        raise AssertionError(f"split {ja!r} / {en!r}")
+    timed = [("en", "Yes.", 0.0, 0.5), ("ja", "はい。", 1.3, 1.9), ("en", "Right.", 2.7, 3.2)]
+    # Turns run from the previous turn's end, so the first covers the pause after "Yes." and the second starts there.
+    turns = [{"start": 0.0, "end": 1.2}, {"start": 1.2, "end": 2.6}, {"start": 2.6, "end": 3.9}]
+    if e.assign_turns(timed, turns) != [(0, False), (1, False), (2, False)]:
+        raise AssertionError(f"turns matched {e.assign_turns(timed, turns)}")
+    if e.assign_turns(timed, [{"start": 0.0, "end": 2.0}])[0][1] is not True:
+        raise AssertionError("a turn over both languages wasn't marked")
+    log = '[  1.00] NEMOTRON lang {"end":1.2,"start":0,"tag":"en-US","text":"Yes."}\n'
+    if e.parse(log)["langs"] != [{"end": 1.2, "start": 0, "tag": "en-US", "text": "Yes."}]:
+        raise AssertionError("the NEMOTRON lang line wasn't parsed")
+    return "script, split, matching and log line as expected"
 
 
 def test_stall_capture(work, args):
@@ -983,7 +1014,7 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("overlay_grip", test_overlay_grip), ("reading_aid", test_reading_aid),
          ("reading_aid_settings", test_reading_aid_settings), ("translation_settings", test_translation_settings),
          ("model_import", test_model_import),
-         ("stall_capture", test_stall_capture), ("transcript", test_transcript),
+         ("mixed_scoring", test_mixed_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
          ("to_english_mlx", test_to_english_mlx), ("second_pass", test_second_pass),

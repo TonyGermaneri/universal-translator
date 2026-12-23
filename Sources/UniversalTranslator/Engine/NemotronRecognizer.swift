@@ -31,6 +31,11 @@ final class NemotronRecognizer: SpeechRecognizer {
     /// Silence after which the stream is reset.
     static let resetPause = 3.0
 
+    /// Test hook (`UT_NEMOTRON_TURN_RESET=1`, scripts/evaluate.py `--turn-reset`): reset the stream after every turn.
+    /// The model tags the language once per stream (FluidAudio's `detectedLanguage()` is the first tag since the last
+    /// reset), so this is how a per-turn language can be read; it costs the next turn the stream's context.
+    nonisolated static let resetsEveryTurn = ProcessInfo.processInfo.environment["UT_NEMOTRON_TURN_RESET"] == "1"
+
     /// The speech locales the model has a language prompt for (the pinned revision's `prompt_dictionary` in
     /// metadata.json, one locale per prompt). The "I speak" list where Apple's `SpeechTranscriber` list isn't
     /// available (macOS 15). Left out: "or-KE" (Odia, Kenya: ambiguous) and "no-NO" (Bokmål and Nynorsk are listed);
@@ -70,7 +75,7 @@ final class NemotronRecognizer: SpeechRecognizer {
         try Task.checkCancellation()
         let manager = StreamingNemotronMultilingualAsrManager()
         try await manager.loadFromShared(shared)
-        await manager.setLanguage(Self.modelLanguage(identifier))
+        await manager.setLanguage(LocalModel.nemotronPromptOverride ?? Self.modelLanguage(identifier))
         if !contextualStrings.isEmpty {
             await manager.setCustomVocabulary(contextualStrings.prefix(100).map { CustomVocabularyTerm(text: $0) })
         }
@@ -86,7 +91,7 @@ final class NemotronRecognizer: SpeechRecognizer {
         let fail: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor in self?.onError?(error) }
         }
-        let deferTurnEnds = Self.defersTurnEnds(identifier), traditional = Self.writesTraditional(identifier)
+        let deferTurnEnds = Self.defersTurnEnds(identifier) && !Self.resetsEveryTurn, traditional = Self.writesTraditional(identifier)
         worker = Task.detached(priority: .userInitiated) {
             await Self.run(manager: manager, items: stream, locale: identifier, deferTurnEnds: deferTurnEnds,
                            traditional: traditional,
@@ -156,11 +161,31 @@ final class NemotronRecognizer: SpeechRecognizer {
             finalizedTokens = timings.count
             DebugLog.write(String(format: "NEMOTRON turn %.0f ms | %@",
                                   (ProcessInfo.processInfo.systemUptime - started) * 1000, text))
+            let tag = await manager.detectedLanguage()
+            DebugLog.write("NEMOTRON lang " + Self.turnLanguageJSON(start: turnStart, end: fed, tag: tag, text: text))
             emit(RecognizerResult(pieces: pieces ?? [TimedPiece(text: Self.presented(text, traditional: traditional),
                                                                  start: nil, end: nil)], isFinal: true,
                                   start: turnStart, end: fed, endOfSpeech: endOfSpeech))
             turnStart = fed
             partial = ""
+        }
+
+        func resetStream() async throws {
+            let all = try await manager.finish()
+            let rest = Self.presented(Self.turnText(String(all.dropFirst(finalized))), traditional: traditional)
+            if !rest.trimmingCharacters(in: .whitespaces).isEmpty {
+                emit(RecognizerResult(pieces: [TimedPiece(text: rest, start: nil, end: nil)], isFinal: true,
+                                      start: turnStart, end: fed))
+            }
+            await manager.reset()
+            DebugLog.write("NEMOTRON reset")
+            turnStart = fed
+            streamStart = fed
+            streamSamples = 0
+            finalized = 0
+            finalizedTokens = 0
+            partial = ""
+            pendingEnd = nil
         }
 
         do {
@@ -202,6 +227,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     let waiting = pendingEnd?.endOfSpeech
                     pendingEnd = nil
                     await finishTurn(endOfSpeech: endOfSpeech ?? waiting, since: started, timed: false)
+                    if Self.resetsEveryTurn, endOfSpeech != nil { try await resetStream() }
                 case .flushTurn(let turn):
                     guard let end = pendingEnd, end.turn == turn else { break }
                     pendingEnd = nil
@@ -213,21 +239,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     }
                     await finishTurn(endOfSpeech: end.endOfSpeech, since: end.since, timed: false)
                 case .reset:
-                    let all = try await manager.finish()
-                    let rest = Self.presented(Self.turnText(String(all.dropFirst(finalized))), traditional: traditional)
-                    if !rest.trimmingCharacters(in: .whitespaces).isEmpty {
-                        emit(RecognizerResult(pieces: [TimedPiece(text: rest, start: nil, end: nil)], isFinal: true,
-                                              start: turnStart, end: fed))
-                    }
-                    await manager.reset()
-                    DebugLog.write("NEMOTRON reset")
-                    turnStart = fed
-                    streamStart = fed
-                    streamSamples = 0
-                    finalized = 0
-                    finalizedTokens = 0
-                    partial = ""
-                    pendingEnd = nil
+                    try await resetStream()
                 }
             }
         } catch {
@@ -274,6 +286,16 @@ final class NemotronRecognizer: SpeechRecognizer {
             offset += count
         }
         return offset == times.count ? pieces : nil
+    }
+
+    /// The `NEMOTRON lang` log line: a finished turn's place in the audio (seconds since listening started), the
+    /// stream's language tag (empty before the model has written one) and its text. scripts/evaluate.py `--mixed`
+    /// matches turns to the spoken sentences by time.
+    nonisolated static func turnLanguageJSON(start: Double, end: Double, tag: String?, text: String) -> String {
+        let fields: [String: Any] = ["start": (start * 100).rounded() / 100, "end": (end * 100).rounded() / 100,
+                                     "tag": tag ?? "", "text": text]
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// The model punctuates a sentence once it hears what follows, so a turn's text can start with the previous
