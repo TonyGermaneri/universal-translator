@@ -9,6 +9,7 @@ checks behind the macOS 15 port and the Dock icon.
   overlay_grip     hovering over the captions shows the move grip; it leaves with the pointer; none when locked
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
+  diagnostics      listening diagnostics: a file of the app's decisions (turn ends, restarts, input level), no words
   mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
   two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
                    heard in its own language, each language's sentences captioned in the other (limits in TWO_WAY)
@@ -670,6 +671,53 @@ def test_transcript(work, args):
     return f"{len(entries)} sentences in {saved[0]}"
 
 
+def test_diagnostics(work, args):
+    """With listening diagnostics on (two-way, English ⇄ Japanese), a spoken passage leaves one Diagnostics file with
+    the app's decisions as they happened: turn ends, a recognition restart after every turn, the input level about once
+    a second, a line per finished sentence; and none of the passage's words. The captions carry the badge meanwhile."""
+    require_models(("Nemotron (all languages)", "nemotron-asr-multilingual-560ms"), *list(NEEDED.items())[1:],
+                   LIVE["llamaCpp"])
+    folder = os.path.join(work, "diagnostics")
+    audio = os.path.join(work, "diagnostics.aiff")
+    log = os.path.join(work, "diagnostics.log")
+    passage = evaluate.PASSAGES["questions"]
+    say(passage + " [[slnc 2500]]", out=audio)
+    duration = float(re.search(r"estimated duration: ([\d.]+)", subprocess.run(
+        ["afinfo", audio], capture_output=True, text=True).stdout).group(1))
+    settings(diagnostics=True, twoWay=True)
+    launch({"UT_AUDIO_FILE": audio, "UT_AUTOSTART": "1", "UT_DEBUG_LOG": log, "UT_TRANSCRIPTS_DIR": folder})
+    deadline = time.time() + duration + 20
+    while time.time() < deadline:
+        time.sleep(0.5)
+        content = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        if stalled_at(passage, content) is None:
+            time.sleep(2)
+            break
+    quit_app()
+    content = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+    finished = sentences(content)
+    assert finished, "no sentence finished"
+    saved = sorted(f for f in os.listdir(folder) if f.startswith("Diagnostics ")) if os.path.isdir(folder) else []
+    assert len(saved) == 1 and re.fullmatch(r"Diagnostics \d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d\.txt", saved[0]), \
+        f"expected one diagnostics file, found {saved}"
+    text = open(os.path.join(folder, saved[0]), encoding="utf-8").read()
+    lines = text.splitlines()
+    assert all(re.match(r"\d\d:\d\d:\d\d\.\d{3} ", l) for l in lines), f"a line without its clock time:\n{text}"
+    assert lines[0].endswith("listening started: two-way, English (United States) ⇄ Japanese") or \
+        lines[0].endswith("listening started: two-way, English ⇄ Japanese"), lines[0]
+    turns = sum("turn ended after" in l for l in lines)
+    restarts = sum("speech recognition restarted (after every turn)" in l for l in lines)
+    levels = sum(re.search(r"input -?\d+ dB, (no )?voice$", l) is not None for l in lines)
+    said = sum("sentence finished" in l for l in lines)
+    assert turns >= 3 and restarts >= 3, f"{turns} turn ends, {restarts} restarts:\n{text}"
+    assert levels >= 0.8 * duration, f"{levels} level lines in a {duration:.0f} s passage"
+    assert said == len(finished), f"{len(finished)} sentences finished, {said} in the file"
+    words = {w.lower() for w in re.findall(r"[A-Za-z]{4,}", evaluate.strip_markup(passage))}
+    leaked = sorted(w for w in words if re.search(rf"\b{w}\b", text.lower()))
+    assert not leaked, f"words of the passage in the diagnostics file: {leaked}"
+    return f"{turns} turn ends, {restarts} restarts, {levels} level lines, {said} sentences, no words"
+
+
 def run_evaluate(engine_name, logs, passages, *extra):
     cmd = [sys.executable, "-I", os.path.join(ROOT, "scripts", "evaluate.py"), "--revision", "off",
            "--engine", engine_name, "--keep-logs", logs, *extra]
@@ -1094,7 +1142,7 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("overlay_grip", test_overlay_grip), ("reading_aid", test_reading_aid),
          ("reading_aid_settings", test_reading_aid_settings), ("translation_settings", test_translation_settings),
          ("model_import", test_model_import),
-         ("mixed_scoring", test_mixed_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript),
+         ("mixed_scoring", test_mixed_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript), ("diagnostics", test_diagnostics),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
          ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("second_pass", test_second_pass),

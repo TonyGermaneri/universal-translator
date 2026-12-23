@@ -18,6 +18,8 @@ final class NemotronRecognizer: SpeechRecognizer {
     let finalizesTurns = true
     var onResult: ((RecognizerResult) -> Void)?
     var onError: ((Error) -> Void)?
+    /// Called when the stream restarts, losing what it heard so far: "after every turn" (two-way) or "long pause".
+    var onRestart: ((String) -> Void)?
 
     private enum Item {
         case audio([Float])
@@ -125,11 +127,14 @@ final class NemotronRecognizer: SpeechRecognizer {
         let fail: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor in self?.onError?(error) }
         }
+        let restarted: @Sendable (String) -> Void = { [weak self] reason in
+            Task { @MainActor in self?.onRestart?(reason) }
+        }
         DebugLog.write("NEMOTRON prompt \(setup.prompt) reset=\(setup.resetsEveryTurn) defer=\(setup.defersTurnEnds)")
         worker = Task.detached(priority: .userInitiated) {
             await Self.run(manager: manager, items: stream, locale: identifier, deferTurnEnds: setup.defersTurnEnds,
                            resetsEveryTurn: setup.resetsEveryTurn, traditional: setup.writesTraditional,
-                           emit: deliver, failed: fail)
+                           emit: deliver, failed: fail, restarted: restarted)
         }
     }
 
@@ -169,7 +174,8 @@ final class NemotronRecognizer: SpeechRecognizer {
     /// resumed); otherwise the chunk is completed with silence at once.
     private nonisolated static func run(manager: StreamingNemotronMultilingualAsrManager, items: AsyncStream<Item>,
                                         locale: String, deferTurnEnds: Bool, resetsEveryTurn: Bool, traditional: Bool, emit: @escaping @Sendable (RecognizerResult) -> Void,
-                                        failed: @escaping @Sendable (Error) -> Void) async {
+                                        failed: @escaping @Sendable (Error) -> Void,
+                                        restarted: @escaping @Sendable (String) -> Void = { _ in }) async {
         let chunkSamples = await manager.config.chunkSamples
         var fed = 0.0              // seconds of real audio received
         var turnStart = 0.0        // where the turn in progress began
@@ -204,7 +210,7 @@ final class NemotronRecognizer: SpeechRecognizer {
             partial = ""
         }
 
-        func resetStream() async throws {
+        func resetStream(_ reason: String) async throws {
             let all = try await manager.finish()
             let rest = Self.presented(Self.turnText(String(all.dropFirst(finalized))), traditional: traditional)
             if !rest.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -213,6 +219,7 @@ final class NemotronRecognizer: SpeechRecognizer {
             }
             await manager.reset()
             DebugLog.write("NEMOTRON reset")
+            restarted(reason)
             turnStart = fed
             streamStart = fed
             streamSamples = 0
@@ -261,7 +268,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     let waiting = pendingEnd?.endOfSpeech
                     pendingEnd = nil
                     await finishTurn(endOfSpeech: endOfSpeech ?? waiting, since: started, timed: false)
-                    if resetsEveryTurn, endOfSpeech != nil { try await resetStream() }
+                    if resetsEveryTurn, endOfSpeech != nil { try await resetStream("after every turn") }
                 case .flushTurn(let turn):
                     guard let end = pendingEnd, end.turn == turn else { break }
                     pendingEnd = nil
@@ -273,7 +280,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     }
                     await finishTurn(endOfSpeech: end.endOfSpeech, since: end.since, timed: false)
                 case .reset:
-                    try await resetStream()
+                    try await resetStream("long pause")
                 }
             }
         } catch {

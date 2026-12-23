@@ -514,6 +514,8 @@ struct AppSettings: Codable, Equatable {
     var menuBarOnly = false
     /// Each listening session's transcript is saved to a text file as it goes (`TranscriptAutosave`).
     var saveTranscript = false
+    /// Listening diagnostics (`DiagnosticsRecorder`): a badge on the captions and a file of the app's decisions, no words.
+    var diagnostics = false
     var timing = TimingSettings()
     var translation = TranslationSettings()
     var speech = SpeechOutputSettings()
