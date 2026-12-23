@@ -23,8 +23,10 @@ struct TwoWayPair: Equatable, Sendable {
     /// Which side "I speak" is: the settings' own direction, the one the glossary applies to.
     var spokenSide: Side
 
-    /// The languages paired with English. Chinese and Korean join once their mixed-speech measurement passes.
-    static let offeredLanguages: Set<String> = ["ja"]
+    /// The languages paired with English. Chinese and Korean join once their mixed-speech measurement passes; until
+    /// then test hook `UT_TWO_WAY_LANGUAGES` (e.g. "zh,ko", scripts/evaluate.py `--offer`) adds them to measure.
+    static let offeredLanguages = Set(["ja"]).union(
+        (ProcessInfo.processInfo.environment["UT_TWO_WAY_LANGUAGES"] ?? "").split(separator: ",").map(String.init))
 
     /// The pair for these settings' languages, or nil when two-way doesn't offer them.
     static func of(source: String, target: String, offered: Set<String> = offeredLanguages) -> TwoWayPair? {

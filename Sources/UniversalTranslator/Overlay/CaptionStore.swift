@@ -363,8 +363,9 @@ final class CaptionStore {
     // MARK: Demo
 
     /// Sample captions, standing in for the session's on screen until they're cleared or speech goes on; the
-    /// session itself (transcript, export) is kept.
-    func showDemo(targetLanguage: String, sourceLanguage: String = "en") {
+    /// session itself (transcript, export) is kept. `twoWay`: the second sentence is spoken in the "Translate to"
+    /// language, so both caption lines show what two-way captions look like.
+    func showDemo(targetLanguage: String, sourceLanguage: String = "en", twoWay: Bool = false) {
         if !isDemo { hiddenByDemo = (sentences, pauses) }
         isDemo = true
         pauses = []
@@ -378,6 +379,12 @@ final class CaptionStore {
         var second = Sentence(source: samples.source2, startedAt: Date())
         second.committed = samples.target2Committed
         second.ghost = samples.target2Ghost
+        if twoWay {
+            let reverse = DemoText.sample(for: Locale(identifier: sourceLanguage).language.languageCode?.identifier ?? sourceLanguage)
+            second = Sentence(source: samples.target2Committed + samples.target2Ghost, startedAt: Date(), isReverse: true)
+            second.committed = reverse.target2Committed
+            second.ghost = reverse.target2Ghost
+        }
         sentences = [first, second]
         paragraphStart = 0
         touch()

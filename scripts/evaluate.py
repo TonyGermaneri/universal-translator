@@ -31,6 +31,10 @@ writes once per stream is per turn. --mixed plays English (Samantha) and Japanes
 segment by segment (the passages' pauses split them; each is said in one language, then the other, as an interpreter
 would), plus "short" (one-word turns, English words inside Japanese), and reports per segment the language the
 turns came out in (their script, and the model's tag), Japanese CER and English WER: the two-way captions question.
+With Chinese or Korean speech (or English captioned in them) the other language is that one (its passages, no
+"short"). --two-way turns the app's two-way captions on (no test hooks needed) and adds, per spoken language, how
+many sentences were captioned in the other language, their chrF against the other language's passage text and the
+first-caption lag.
 
 --script-only LLM_BENCH skips the app and the speech: it translates the scripts sentence by sentence and scores them,
 which separates the translation model's share of chrF from recognition and streaming.
@@ -147,6 +151,7 @@ def defaults_for(args):
         "sourceLocale": args.source,
         "hasCompletedFirstRun": True,
         "recognizer": args.recognizer,
+        "twoWay": args.two_way,
         "translation": {"backend": args.live, "revision": args.revision, "localEngine": args.engine, "liveModel": args.live_model, "lmStudioURL": args.lmstudio_url,
                         "lmStudioModel": args.lmstudio_model, "lmStudioTemplate": args.lmstudio_template},
         "timing": {"stability": args.stability, "neuralVAD": args.vad == "silero", "smartTurn": args.turn == "on"},
@@ -175,6 +180,8 @@ def run_passage(name, text, args, workdir, audio=None):
         env["UT_NEMOTRON_PROMPT"] = args.prompt
     if args.turn_reset:
         env["UT_NEMOTRON_TURN_RESET"] = "1"
+    if args.offer:
+        env["UT_TWO_WAY_LANGUAGES"] = args.offer
     proc = subprocess.Popen([APP], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # The app stopped logging well before the end (seen with llama.cpp, no crash): record what it's doing. While the
     # passage is being spoken the log never rests for long, so 5 s of quiet then is a stall; caught only at the end
@@ -420,17 +427,28 @@ def summarize(name, r):
 
 
 # --mixed: short turns between the passages' segments, and English words inside Japanese (as they're written in
-# Japanese meetings: Latin letters for product names and acronyms).
+# Japanese meetings: Latin letters for product names and acronyms). Japanese only.
 SHORT = [("en", "So, can everyone see my screen?"), ("ja", "はい、見えます。"), ("en", "Great."),
          ("ja", "ちょっと待ってください。"), ("en", "Yes."), ("ja", "はい。"), ("en", "Okay, thank you."),
          ("ja", "そうですね。"), ("ja", "次のミーティングはZoomでやりましょう。"), ("en", "Sounds good."),
          ("ja", "このPDFをSlackで送ってください。"), ("en", "Sure, I'll send it right after the call."),
          ("ja", "CPUの使用率が高いですね。"), ("en", "Right."), ("ja", "わかりました。"), ("en", "No.")]
-# Which language each mixed passage starts in (then segment by segment: one language, the other, the next segment).
-MIXED_FIRST = {"meeting": "en", "technical": "ja", "questions": "en", "monologue": "en"}
-VOICES = {"en": "Samantha", "ja": "Kyoko"}
+# Which language each mixed passage starts in ("other": Japanese, Chinese or Korean), then segment by segment.
+MIXED_FIRST = {"meeting": "en", "technical": "other", "questions": "en", "monologue": "en"}
 SWITCH_PAUSE = 0.8   # seconds between one language and the other (an interpreter starting)
-CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff9f々〆ヶ]")
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff66-\uff9f々〆ヶ\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+# The other language's speech locale for a caption language (English speech captioned in it).
+SPEECH_LOCALES = {"ja": "ja-JP", "zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW", "ko": "ko-KR"}
+
+
+def mixed_other(args):
+    """The other language's speech locale in a mixed run: the speech locale unless that's English, else the caption
+    language's."""
+    return args.source if not args.source.startswith("en") else SPEECH_LOCALES[args.target]
+
+
+def mixed_names(other):
+    return list(MIXED_FIRST) + (["short"] if other.startswith("ja") else [])
 
 
 def segments(text):
@@ -440,27 +458,29 @@ def segments(text):
             if parts[i].strip()]
 
 
-def mixed_script(name):
-    """[(language, text, pause after)] for a mixed passage."""
+def mixed_script(name, other="ja-JP"):
+    """[(language, text, pause after)] for a mixed passage; the language is "en" or the other's code ("ja", ...)."""
+    code = other.split("-")[0]
     if name == "short":
         return [(lang, text, 0.8) for lang, text in SHORT]
-    first = MIXED_FIRST[name]
-    second = "ja" if first == "en" else "en"
-    texts = {"en": segments(PASSAGES[name]), "ja": segments(JA[name])}
-    assert len(texts["en"]) == len(texts["ja"]), name
+    first = "en" if MIXED_FIRST[name] == "en" else code
+    second = code if first == "en" else "en"
+    texts = {"en": segments(PASSAGES[name]), code: segments(SOURCES[other][1][name])}
+    assert len(texts["en"]) == len(texts[code]), name
     out = []
     for (a, pause), (b, _) in zip(texts[first], texts[second]):
         out += [(first, a, SWITCH_PAUSE), (second, b, max(pause, SWITCH_PAUSE))]
     return out
 
 
-def build_mixed_audio(name, script, workdir):
+def build_mixed_audio(name, script, workdir, other="ja-JP"):
     """One WAV of the script, each part in its language's voice: (path, [(language, text, start s, end s)])."""
     import wave
     rate, frames, timed, t = 22050, [], [], 0.0
     for i, (lang, text, pause) in enumerate(script):
         part = os.path.join(workdir, f"{name}-{i}.wav")
-        subprocess.run(["say", "-v", VOICES[lang], "-r", "175", "--file-format=WAVE", f"--data-format=LEI16@{rate}",
+        voice = SOURCES["en-US"][0] if lang == "en" else SOURCES[other][0]
+        subprocess.run(["say", "-v", voice, "-r", "175", "--file-format=WAVE", f"--data-format=LEI16@{rate}",
                         "-o", part, text], check=True)
         with wave.open(part) as w:
             assert w.getframerate() == rate and w.getnchannels() == 1 and w.getsampwidth() == 2, part
@@ -478,17 +498,18 @@ def build_mixed_audio(name, script, workdir):
     return audio, timed
 
 
-def script_language(text):
-    """The language a turn came out in, by its script: Japanese if its kana and kanji outnumber its Latin words; None
-    for a turn with neither (Nemotron finishes some turns with no text)."""
+def script_language(text, other="ja"):
+    """The language a turn came out in, by its script: the other language (kana and kanji, hanzi or hangul) if its
+    characters outnumber its Latin words; None for a turn with neither (Nemotron finishes some turns with no text)."""
     if not CJK.search(text) and not re.search(r"[A-Za-z]", text):
         return None
-    return "ja" if len(CJK.findall(text)) >= max(1, len(re.findall(r"[A-Za-z]+", text))) else "en"
+    return other if len(CJK.findall(text)) >= max(1, len(re.findall(r"[A-Za-z]+", text))) else "en"
 
 
 def split_by_script(text):
-    """A turn's text as (Japanese, English): runs of kana/kanji (and the punctuation after them) to Japanese, Latin words
-    to English, digits to whichever comes next (3月 → Japanese, 200 milliseconds → English), else before."""
+    """A turn's text as (other language, English): runs of kana/kanji/hanzi/hangul (and the punctuation after them) to
+    the other language, Latin words to English, digits to whichever comes next (3月 → Japanese, 200 milliseconds →
+    English), else before."""
     tokens = re.findall(r"\d+|[A-Za-z][A-Za-z']*|[^\sA-Za-z\d]+", text)
     kinds = ["d" if t[0].isdigit() else "en" if t[0].isascii() and t[0].isalpha() else
              "ja" if CJK.search(t) else "p" for t in tokens]
@@ -514,54 +535,108 @@ def assign_turns(timed, turns):
     return out
 
 
+def mixed_scores(name, timed, r, other="ja-JP"):
+    """One mixed passage's results from its log (`parse`) and its parts (`build_mixed_audio`): per part the language
+    its turns came out in; the other language's and English's reference and recognized text; and, for two-way
+    captions, per spoken language its finished sentences (`SENTENCE` lines), how many came out in the wrong language
+    or not at all, their captions against the other language's text (the passages translate each other), and lags."""
+    code = other.split("-")[0]
+    turns = r["langs"]
+    placed = assign_turns(timed, turns) if turns and timed else []
+    by_part = collections.defaultdict(list)
+    for turn, (i, spans) in zip(turns, placed):
+        by_part[i].append((turn, spans))
+    totals, lines = collections.Counter(), []
+    for i, (lang, text, start, end) in enumerate(timed):
+        got = [(t, s) for t, s in by_part.get(i, []) if script_language(t["text"], code)]
+        scripts = {script_language(t["text"], code) for t, _ in got}
+        tags = {(t["tag"] or "none")[:2] for t, _ in got}
+        script_ok = bool(got) and scripts == {lang}
+        tag_ok = bool(got) and tags == {lang}
+        spans = any(s for _, s in got)
+        totals.update(parts=1, script_ok=script_ok, tag_ok=tag_ok, spans=spans, missed=not got)
+        if len(text) <= 25 or name == "short":
+            totals.update(short=1, short_script_ok=script_ok, short_tag_ok=tag_ok)
+        heard = " / ".join(t["text"] for t, _ in got) or "(nothing)"
+        lines.append(f"  {'ok ' if script_ok else 'BAD'} {lang} {start:6.2f}-{end:6.2f} script "
+                     f"{','.join(sorted(scripts)) or '-'} tag {','.join(sorted(tags)) or '-'}"
+                     f"{' spans a switch' if spans else ''} | {text} → {heard}")
+    out = {"totals": totals, "lines": lines}
+    if name != "short":
+        other_heard, en_heard = zip(*(split_by_script(t["text"]) for t in turns)) if turns else ((), ())
+        out["other"] = ("".join(t for l, t, _, _ in timed if l == code), "".join(other_heard))
+        out["en"] = (" ".join(t for l, t, _, _ in timed if l == "en"), " ".join(en_heard))
+    directions = {}
+    for lang in ("en", code):
+        said = [s for s in r["sentences"] if script_language(s["source"], code) == lang]
+        into = code if lang == "en" else "en"
+        reference = (" " if into == "en" or code == "ko" else "").join(t for l, t, _, _ in timed if l == into)
+        directions[lang] = {
+            "sentences": len(said),
+            "wrong": sum(script_language(s.get("translation", ""), code) == lang for s in said),
+            "untranslated": sum(script_language(s.get("translation", ""), code) is None for s in said),
+            "reference": reference if name != "short" else "",
+            "captions": " ".join(s.get("final", "") for s in said) if name != "short" else "",
+            "lags": [s["firstOutputAfterSpeechStartMs"] for s in said if s.get("firstOutputAfterSpeechStartMs", -1) >= 0],
+        }
+    out["directions"] = directions
+    return out
+
+
 def run_mixed(args):
-    names = args.passage or list(MIXED_FIRST) + ["short"]
-    print(f"mixed: prompt={args.prompt or args.source} turn-reset={args.turn_reset} source={args.source} "
-          f"target={args.target} live={args.live} revision={args.revision}")
+    other = mixed_other(args)
+    code = other.split("-")[0]
+    names = args.passage or mixed_names(other)
+    print(f"mixed: en + {other} two-way={args.two_way} prompt={args.prompt or args.source} turn-reset={args.turn_reset} "
+          f"source={args.source} target={args.target} live={args.live} revision={args.revision}")
     totals = collections.Counter()
-    ja_refs, ja_hyps, en_refs, en_hyps = [], [], [], []
+    refs = {"other": ([], []), "en": ([], [])}
+    directions = {lang: collections.defaultdict(list) for lang in ("en", code)}
     with tempfile.TemporaryDirectory() as workdir:
         for name in names:
-            script = mixed_script(name)
-            audio, timed = build_mixed_audio(name, script, workdir)
+            script = mixed_script(name, other)
+            audio, timed = build_mixed_audio(name, script, workdir, other)
+            if args.keep_logs:
+                os.makedirs(args.keep_logs, exist_ok=True)
+                with open(os.path.join(args.keep_logs, f"{name}.timed.json"), "w", encoding="utf-8") as f:
+                    json.dump(timed, f, ensure_ascii=False)
             r = run_passage(name, None, args, workdir, audio=audio)
+            scores = mixed_scores(name, timed, r, other)
             turns = r["langs"]
-            placed = assign_turns(timed, turns) if turns and timed else []
             print(f"\n{name}: {len(timed)} parts, {len(turns)} turns"
                   + (f" (first turn {turns[0]['start']:.2f}-{turns[0]['end']:.2f} s, first part "
                      f"{timed[0][2]:.2f}-{timed[0][3]:.2f} s)" if turns else ""))
-            by_part = collections.defaultdict(list)
-            for turn, (i, spans) in zip(turns, placed):
-                by_part[i].append((turn, spans))
-            for i, (lang, text, start, end) in enumerate(timed):
-                got = [(t, s) for t, s in by_part.get(i, []) if script_language(t["text"])]
-                scripts = {script_language(t["text"]) for t, _ in got}
-                tags = {(t["tag"] or "none")[:2] for t, _ in got}
-                script_ok = bool(got) and scripts == {lang}
-                tag_ok = bool(got) and tags == {lang}
-                spans = any(s for _, s in got)
-                totals.update(parts=1, script_ok=script_ok, tag_ok=tag_ok, spans=spans, missed=not got)
-                if len(text) <= 25 or name == "short":
-                    totals.update(short=1, short_script_ok=script_ok, short_tag_ok=tag_ok)
-                heard = " / ".join(t["text"] for t, _ in got) or "(nothing)"
-                mark = "ok " if script_ok else "BAD"
-                print(f"  {mark} {lang} {start:6.2f}-{end:6.2f} script {','.join(sorted(scripts)) or '-'} tag "
-                      f"{','.join(sorted(tags)) or '-'}{' spans a switch' if spans else ''} | {text} → {heard}")
-            if name != "short":
-                ja_heard, en_heard = zip(*(split_by_script(t["text"]) for t in turns)) if turns else ((), ())
-                ja_ref = "".join(t for l, t, _, _ in timed if l == "ja")
-                en_ref = " ".join(t for l, t, _, _ in timed if l == "en")
-                ja_refs.append(ja_ref), ja_hyps.append("".join(ja_heard))
-                en_refs.append(en_ref), en_hyps.append(" ".join(en_heard))
-                print(f"  ja CER {cer('ja-JP', ja_ref, ''.join(ja_heard))[0]:.1%} | en WER "
-                      f"{wer(en_ref, ' '.join(en_heard))[0]:.1%}")
+            print("\n".join(scores["lines"]))
+            totals.update(scores["totals"])
+            for key in ("other", "en"):
+                if key in scores:
+                    refs[key][0].append(scores[key][0]), refs[key][1].append(scores[key][1])
+            if "other" in scores:
+                print(f"  {code} CER {cer(other, *scores['other'])[0]:.1%} | en WER {wer(*scores['en'])[0]:.1%}")
+            for lang, d in scores["directions"].items():
+                for k, v in d.items():
+                    directions[lang][k] += v if isinstance(v, list) else [v]
+                if args.two_way and d["sentences"]:
+                    lag = sum(d["lags"]) / len(d["lags"]) / 1000 if d["lags"] else float("nan")
+                    chrf_text = f" chrF {chrf(d['reference'], d['captions']):.1f}" if d["reference"] else ""
+                    print(f"  {lang} → {code if lang == 'en' else 'en'}: {d['sentences']} sentences, {d['wrong']} "
+                          f"captioned in the wrong language, {d['untranslated']} not at all{chrf_text}, first caption "
+                          f"{lag:.1f} s after the speaker starts")
     n, s = totals["parts"], totals["short"]
     print(f"\noverall: language by script {totals['script_ok']}/{n}, by tag {totals['tag_ok']}/{n}; short parts "
           f"{totals['short_script_ok']}/{s} by script, {totals['short_tag_ok']}/{s} by tag; {totals['spans']} parts share a "
           f"turn with the other language; {totals['missed']} heard nothing")
-    if ja_refs:
-        print(f"overall: ja CER {cer('ja-JP', ''.join(ja_refs), ''.join(ja_hyps))[0]:.1%} | en WER "
-              f"{wer(' '.join(en_refs), ' '.join(en_hyps))[0]:.1%}")
+    if refs["other"][0]:
+        print(f"overall: {code} CER {cer(other, ''.join(refs['other'][0]), ''.join(refs['other'][1]))[0]:.1%} | en WER "
+              f"{wer(' '.join(refs['en'][0]), ' '.join(refs['en'][1]))[0]:.1%}")
+    if args.two_way:
+        for lang, d in directions.items():
+            lags = d["lags"]
+            refs_text = " ".join(x for x in d["reference"] if x)
+            print(f"overall two-way {lang} → {code if lang == 'en' else 'en'}: {sum(d['sentences'])} sentences, "
+                  f"{sum(d['wrong'])} wrong language, {sum(d['untranslated'])} untranslated, chrF "
+                  f"{chrf(refs_text, ' '.join(x for x in d['captions'] if x)):.1f}, first caption "
+                  f"{(sum(lags) / len(lags) / 1000 if lags else float('nan')):.1f} s")
     subprocess.run(["defaults", "delete", SUITE], capture_output=True)
 
 
@@ -618,7 +693,12 @@ def main():
                    "runs the multilingual model")
     p.add_argument("--turn-reset", action="store_true", help="restart Nemotron's stream after every turn (a language "
                    "tag per turn)")
-    p.add_argument("--mixed", action="store_true", help="English and Japanese alternating in one file (see above)")
+    p.add_argument("--mixed", action="store_true", help="English and Japanese (or Chinese or Korean: the speech language, "
+                   "or the caption language for English speech) alternating in one file (see above)")
+    p.add_argument("--offer", metavar="CODES", help="two-way pairs the app doesn't offer yet, to measure them "
+                   "(UT_TWO_WAY_LANGUAGES, e.g. zh,ko)")
+    p.add_argument("--two-way", action="store_true", help="two-way captions (the app's setting): with --mixed, also "
+                   "scores each spoken language's captions in the other")
     p.add_argument("--script-model", metavar="PATH", help="with --script-only: this model instead of Hy-MT2 1.8B "
                    "(e.g. the 7B second-pass model's .gguf)")
     args = p.parse_args()

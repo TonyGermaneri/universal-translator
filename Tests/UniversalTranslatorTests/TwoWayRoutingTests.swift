@@ -106,6 +106,25 @@ import TranslatorCore
         #expect(shown[1].committed == "Any questions?" && shown[1].ghost.isEmpty && shown[1].source == "何か質問は？")
         #expect(shown[1].id == captions.sentences[1].id && !shown[1].isFinished)
         #expect(captions.displayedParagraph.startIndex == captions.paragraph.startIndex)
+        #expect(Array(CaptionBox.shown(captions)) == shown)   // what the overlay draws
+    }
+
+    @Test func sampleCaptionsShowBothLinesInTheirLanguage() {
+        for (source, target) in [("ja-JP", "en"), ("en-US", "ja")] {
+            let captions = CaptionStore()
+            captions.showDemo(targetLanguage: target, sourceLanguage: source, twoWay: true)
+            let shown = Array(captions.displayedParagraph)
+            let pair = TwoWayPair.of(source: source, target: target)!
+            func side(_ text: String) -> PairSide { TwoWayScript.side(of: tokens(text, locale: pair.otherLocale).map(\.text)) }
+            #expect(shown.count == 2 && shown.contains { $0.isReverse })
+            for s in shown {
+                #expect(side(s.committed + s.ghost) == pair.spokenSide.opposite, "\(source): \(s.committed + s.ghost)")
+                #expect(side(s.source) == pair.spokenSide, "\(source): \(s.source)")
+            }
+        }
+        let oneWay = CaptionStore()
+        oneWay.showDemo(targetLanguage: "en", sourceLanguage: "ja-JP")
+        #expect(!oneWay.sentences.contains { $0.isReverse })
     }
 
     @Test func aTurnThatChangesLanguageIsCutThere() {

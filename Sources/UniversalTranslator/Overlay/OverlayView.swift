@@ -134,7 +134,11 @@ struct CaptionBox: View {
         var kind: Kind
     }
 
-    private var paragraph: ArraySlice<CaptionStore.Sentence> { captions.displayedParagraph }
+    private var paragraph: ArraySlice<CaptionStore.Sentence> { Self.shown(captions) }
+
+    /// The sentences the caption lines show: two-way captions' reverse sentences swapped, so each line keeps to one
+    /// language.
+    static func shown(_ captions: CaptionStore) -> ArraySlice<CaptionStore.Sentence> { captions.displayedParagraph }
 
     /// The paragraph as styled runs, in reading order.
     private func runs(now: Date) -> [Run] {
