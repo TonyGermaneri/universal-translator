@@ -48,8 +48,9 @@ struct MemoryEstimate: Equatable {
         if let live {
             parts.append(Part(kind: .live, title: "Live translation: \(live.name)", bytes: live.bytes))
         }
-        // A second pass with the live model shares it (LiveTranslationController loads it once).
-        let second: LocalModel? = switch s.translation.revision {
+        // A second pass with the live model shares it (LiveTranslationController loads it once), and with live
+        // translation off there's none.
+        let second: LocalModel? = switch s.translation.backend == .none ? .off : s.translation.revision {
         case .localLLMLarge: LocalModel.reviser(for: s)
         case .localLLMSmall: LocalModel.live(for: s)
         default: nil

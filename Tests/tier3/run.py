@@ -379,6 +379,43 @@ def test_reading_aid_settings(work, args):
     return "pickers in General (" + ", ".join(results) + "), only a note in Overlay Appearance"
 
 
+def test_translation_settings(work, args):
+    """Settings → Translation opens on settings saved before its redesign showing what they load (one Live
+    translation choice over the stored backend and live model; Hy-MT3 greyed out on MLX; rows only for the models in
+    use; TranslateGemma for Croatian), and leaves them as saved: the picker is a view over them, not a migration."""
+    cases = [
+        ("old default", {}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=hyMT2 ", "offered=hyMT3,hyMT2,", "second=localLLMLarge ", "rows=hy-mt2-1.8b-q4,hy-mt2-7b-q4 ", "engine=advanced"]),
+        ("hy-mt3 alone", {}, {"backend": "localLLM", "revision": "off", "localEngine": "llamaCpp", "liveModel": "hyMT3"},
+         ["live=hyMT3 ", "second=off ", "rows=hy-mt3-1.8b-q4 "]),
+        ("hy-mt3 on mlx", {}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "mlx", "liveModel": "hyMT3"},
+         ["live=hyMT2 ", "offered=hyMT3(disabled),hyMT2,", "rows=hy-mt2-1.8b-mlx-8bit,hy-mt2-7b-mlx-4bit "]),
+        ("lm studio + 1.8B", {}, {"backend": "lmStudio", "revision": "localLLMSmall", "localEngine": "llamaCpp", "liveModel": "hyMT3"},
+         ["live=lmStudio ", "second=localLLMSmall ", "rows=hy-mt3-1.8b-q4 "]),
+        ("translation off", {}, {"backend": "none", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=off ", "rows= "]),
+        ("croatian", {"targetLanguage": "hr"}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=translateGemma ", "offered=translateGemma,", "second=off ", "rows=translategemma-4b-q4 ", "engine=hidden"]),
+    ]
+    for name, fields, translation, expected in cases:
+        log = os.path.join(work, f"translation-settings-{name.replace(' ', '-')}.log")
+        settings(translation=dict(translation), **fields)
+        launch({"UT_DEBUG_LOG": log, "UT_OPEN": "settings", "UT_SETTINGS_SECTION": "translation"})
+        shown = wait_for(log, r"TRANSLATION SETTINGS", 20)
+        time.sleep(1)
+        quit_app()
+        text = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        assert shown, f"{name}: the Translation page didn't show: {text.strip()[-300:]}"
+        line = re.findall(r"TRANSLATION SETTINGS (.*)", text)[0] + " "
+        for part in expected:
+            assert part in line, f"{name}: expected {part!r} in {line!r}"
+        saved = subprocess.run(["defaults", "export", SUITE, "-"], capture_output=True, check=True).stdout
+        stored = json.loads(plistlib.loads(saved)["settings.v1"])["translation"]
+        changed = {k: (v, stored.get(k)) for k, v in translation.items() if stored.get(k) != v}
+        assert not changed, f"{name}: opening the page changed saved settings {changed}"
+    return f"{len(cases)} saved settings shown as what they load, none changed"
+
+
 def test_stall_capture(work, args):
     """The engine tests' evidence for a stuck app: evaluate.py samples an app whose log has gone quiet, and one that
     doesn't quit when asked, then kills it. Checked with a stand-in app that logs once, then ignores everything."""
@@ -775,7 +812,8 @@ def test_mic(work, args):
 
 TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay_display", test_overlay_display),
          ("overlay_grip", test_overlay_grip), ("reading_aid", test_reading_aid),
-         ("reading_aid_settings", test_reading_aid_settings), ("model_import", test_model_import),
+         ("reading_aid_settings", test_reading_aid_settings), ("translation_settings", test_translation_settings),
+         ("model_import", test_model_import),
          ("stall_capture", test_stall_capture), ("transcript", test_transcript),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),

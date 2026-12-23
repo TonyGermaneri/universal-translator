@@ -50,22 +50,13 @@ enum TranslatorKind: String, Codable, CaseIterable, Identifiable {
     case none
 
     var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .localLLM: return "Hy-MT 1.8B (on-device translation LLM, steadiest)"
-        case .apple: return "Apple Translation (on-device, fastest)"
-        case .appleIntelligence: return "Apple Intelligence model (on-device LLM)"
-        case .lmStudio: return "LM Studio (or another OpenAI-compatible server)"
-        case .none: return "None (show transcription only)"
-        }
-    }
     var needsAppleModels: Bool { self == .apple || self == .appleIntelligence }
     /// The choices this system offers (Apple Translation and Apple Intelligence need macOS 26).
     static var selectable: [Self] { choices(hasAppleModels: Platform.hasAppleModels) }
     static func choices(hasAppleModels: Bool) -> [Self] { hasAppleModels ? allCases : allCases.filter { !$0.needsAppleModels } }
 }
 
-/// The runtime for the on-device Hy-MT2 models. Each has its own downloads.
+/// The runtime for the on-device Hy-MT models. Each has its own downloads.
 enum LocalEngine: String, Codable, CaseIterable, Identifiable {
     case llamaCpp
     case mlx
@@ -79,7 +70,8 @@ enum LocalEngine: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// Which Hy-MT 1.8B the live translator runs on llama.cpp. Hy-MT3 (Tencent, November 2026, Apache-2.0) has Hy-MT2's
+/// Which Hy-MT 1.8B the live translator runs on llama.cpp (Settings → Translation shows it as part of the Live
+/// translation choice, `LiveChoice`). Hy-MT3 (Tencent, November 2026, Apache-2.0) has Hy-MT2's
 /// architecture, special tokens and chat template; on the ja-JP scripts alone it scored chrF 66.8 against Hy-MT2
 /// 1.8B's 63.3 and the 7B's 66.2 (2026-12-22). Tencent publishes no MLX build, so the MLX engine keeps Hy-MT2.
 enum LiveModel: String, Codable, CaseIterable, Identifiable {
@@ -87,12 +79,6 @@ enum LiveModel: String, Codable, CaseIterable, Identifiable {
     case hyMT3
 
     var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .hyMT2: return "Hy-MT2 1.8B"
-        case .hyMT3: return "Hy-MT3 1.8B (newer, more accurate)"
-        }
-    }
 }
 
 /// The translator that re-translates each finished sentence and may revise what's on screen.
@@ -105,16 +91,6 @@ enum RevisionBackend: String, Codable, CaseIterable, Identifiable {
     case lmStudio
 
     var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .off: return "Off"
-        case .localLLMLarge: return "Hy-MT2 7B (on-device translation LLM, best quality)"
-        case .localLLMSmall: return "Hy-MT2 1.8B (on-device translation LLM)"
-        case .appleHighFidelity: return "Apple Translation, high fidelity (on-device)"
-        case .appleIntelligence: return "Apple Intelligence model (on-device LLM)"
-        case .lmStudio: return "LM Studio (or another OpenAI-compatible server)"
-        }
-    }
     var needsAppleModels: Bool { self == .appleHighFidelity || self == .appleIntelligence }
     /// The choices this system offers (Apple Translation and Apple Intelligence need macOS 26).
     static var selectable: [Self] { choices(hasAppleModels: Platform.hasAppleModels) }
@@ -412,9 +388,9 @@ struct OverlaySettings: Codable, Equatable {
 struct TranslationSettings: Codable, Equatable {
     /// Live translator. Hy-MT2 falls back to Apple Translation until it's downloaded.
     var backend: TranslatorKind = .localLLM
-    /// Second pass over finished sentences. Falls back when the model isn't downloaded.
+    /// Second pass over finished sentences (titles: `SecondPassChoice`). Falls back when the model isn't downloaded.
     var revision: RevisionBackend = .localLLMLarge
-    /// Runtime for the on-device Hy-MT2 models.
+    /// Runtime for the on-device Hy-MT models.
     var localEngine: LocalEngine = .llamaCpp
     /// The live 1.8B model on llama.cpp (settings saved before it existed decode as Hy-MT2).
     var liveModel: LiveModel = .hyMT2
