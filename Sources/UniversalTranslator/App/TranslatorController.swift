@@ -19,6 +19,9 @@ final class TranslatorController {
     var onStateChange: (() -> Void)?
     /// The session's transcript file, when saving it is on.
     let transcript = TranscriptAutosave()
+    /// Frees the translation models a while after listening stops (see ModelRelease.swift).
+    private var idleRelease: IdleRelease!
+    private var pressure: MemoryPressureMonitor?
 
     init(settings: SettingsStore, captions: CaptionStore) {
         self.settings = settings
@@ -33,6 +36,34 @@ final class TranslatorController {
         settings.observe { [weak self] old, new in self?.settingsChanged(old, new) }
         captions.onFinishedSentenceChange = { [weak self] s in
             self?.transcript.record(id: s.id, started: s.startedAt, source: s.source, translation: s.committed)
+        }
+        idleRelease = IdleRelease { [weak self] in self?.releaseModels(reason: "idle") }
+        pressure = MemoryPressureMonitor { [weak self] level in self?.memoryPressure(level) }
+    }
+
+    /// Frees every translation model once listening has stopped and its last captions have drained.
+    private func releaseModels(reason: String) {
+        Task {
+            await transition?.value
+            guard !isListening else { return }
+            translation.releaseTranslators()
+            LocalModelStore.shared.unloadTranslationModels(reason: reason)
+        }
+    }
+
+    private func memoryPressure(_ level: MemoryPressureLevel) {
+        DebugLog.write("MEMORY pressure \(level.rawValue)")
+        log.info("Memory pressure: \(level.rawValue, privacy: .public)")
+        switch ModelRelease.onPressure(level, listening: isListening) {
+        case .none: break
+        case .secondPass:
+            // Everything but the live model: also any model loaded but no longer used.
+            let secondPass = translation.dropSecondPass()
+            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse, reason: "pressure",
+                                                           pausedSecondPass: secondPass)
+        case .all:
+            idleRelease.listeningStarted() // nothing left for the timer to do
+            releaseModels(reason: "pressure")
         }
     }
 
@@ -60,6 +91,7 @@ final class TranslatorController {
         guard !isListening else { return }
         isListening = true
         beginsNewSession = true
+        idleRelease.listeningStarted()
         LocalModelStore.shared.selectSpeechModel(for: settings.settings)
         captions.status = .preparing("Preparing translation…")
         updateEngine()
@@ -73,12 +105,13 @@ final class TranslatorController {
         captions.status = .idle
         speech.stop()
         updateEngine()
+        idleRelease.listeningStopped()
     }
 
     private func startEngine() async throws {
         captions.status = .preparing("Preparing translation…")
         try checkRequiredModels()
-        try await translation.configure()
+        try await translation.configure(secondPassAllowed: ModelRelease.allowsSecondPass(pressure?.level ?? .normal))
         try Task.checkCancellation()
         let recognizer = makeRecognizer()
         DebugLog.write("RECOGNIZER \(recognizer.name)")
@@ -158,6 +191,7 @@ final class TranslatorController {
                     transcript.end()
                     isListening = false
                     isPaused = false
+                    idleRelease.listeningStopped()
                     captions.status = .error(error.localizedDescription)
                     captions.touch()
                 }

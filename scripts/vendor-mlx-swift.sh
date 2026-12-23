@@ -15,7 +15,11 @@ DEST=".build/vendor/mlx-swift"
 REV="$(/usr/bin/python3 -I -c '
 import json, sys
 pins = json.load(open("Package.resolved"))["pins"]
-print(next(p["state"]["revision"] for p in pins if p["identity"] == "mlx-swift"))
+rev = next((p["state"]["revision"] for p in pins if p["identity"] == "mlx-swift"), None)
+if rev is None:
+    # A run killed before restoring it leaves the file without the pin, and every later run then kept that copy.
+    sys.exit("Package.resolved has no mlx-swift pin (a resolve on Swift < 6.3 dropped it): git checkout Package.resolved")
+print(rev)
 ')"
 
 if [[ -f "$DEST/.vendored-rev" && "$(cat "$DEST/.vendored-rev")" == "$REV" ]]; then

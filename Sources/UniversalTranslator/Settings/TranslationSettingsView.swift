@@ -57,6 +57,10 @@ struct TranslationSettingsView: View {
                         Text(revision == .localLLMLarge && store.settings.includesCroatian ? "TranslateGemma 4B (on-device)" : revision.title).tag(revision)
                     }
                 }
+                if store.settings.translation.backend == .none, revisionSelection.wrappedValue != .off {
+                    Label(Self.noSecondPassWithoutLive, systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
                 if revisionSelection.wrappedValue == .localLLMLarge, localModels.state(largeModel) != .ready {
                     HStack {
                         Label("The second pass is off until \(largeModel.name) is downloaded.",
@@ -169,6 +173,10 @@ struct TranslationSettingsView: View {
 
     private var smallModel: LocalModel { LocalModel.live(for: store.settings) }
     private var largeModel: LocalModel { LocalModel.reviser(for: store.settings) }
+
+    /// Shown when the live translator is None: `LiveTranslationController.configure()` makes a second pass only with a
+    /// live translator, so none runs and none is loaded.
+    static let noSecondPassWithoutLive = "With no live translator there's no second pass: it revises live translations. Nothing is loaded for it."
 
     // The Croatian pair has one local model. A second pass with the same live model is already skipped.
     private var revisionChoices: [RevisionBackend] {
