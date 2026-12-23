@@ -189,6 +189,7 @@ final class TranslatorController {
             || old.translation.backend != new.translation.backend
             || old.translation.revision != new.translation.revision
             || old.translation.localEngine != new.translation.localEngine
+            || old.translation.liveModel != new.translation.liveModel
             || old.timing.stability != new.timing.stability
             || old.timing.neuralVAD != new.timing.neuralVAD
             || old.timing.smartTurn != new.timing.smartTurn

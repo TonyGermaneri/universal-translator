@@ -35,6 +35,12 @@ struct TranslationSettingsView: View {
                     }
                 }
                 Note(backendNote)
+                if store.settings.translation.backend == .localLLM, !store.settings.includesCroatian,
+                   store.settings.translation.localEngine == .llamaCpp {
+                    Picker("Live model", selection: $store.settings.translation.liveModel) {
+                        ForEach(LiveModel.allCases) { Text($0.title).tag($0) }
+                    }
+                }
                 if store.settings.translation.backend == .localLLM, !store.settings.includesCroatian, localModels.state(smallModel) != .ready {
                     HStack {
                         Label(Platform.hasAppleModels ? "Apple Translation is used until \(smallModel.name) is downloaded."

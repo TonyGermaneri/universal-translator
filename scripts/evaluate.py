@@ -140,7 +140,7 @@ def defaults_for(args):
         "sourceLocale": args.source,
         "hasCompletedFirstRun": True,
         "recognizer": args.recognizer,
-        "translation": {"backend": args.live, "revision": args.revision, "localEngine": args.engine, "lmStudioURL": args.lmstudio_url,
+        "translation": {"backend": args.live, "revision": args.revision, "localEngine": args.engine, "liveModel": args.live_model, "lmStudioURL": args.lmstudio_url,
                         "lmStudioModel": args.lmstudio_model, "lmStudioTemplate": args.lmstudio_template},
         "timing": {"stability": args.stability, "neuralVAD": args.vad == "silero", "smartTurn": args.turn == "on"},
     }
@@ -405,7 +405,8 @@ LANGUAGE_NAMES = {"en": "English", "ja": "Japanese", "zh": "Chinese", "ko": "Kor
 def script_only(args):
     """chrF of the scripts themselves translated by Hy-MT2 (1.8B, or --script-model) through llm-bench, one sentence at a time, without
     speech or context: how much of the score is the translation model's own."""
-    model = args.script_model or os.path.join(MODELS, "Hy-MT2-1.8B-Q4_K_M.gguf" if args.engine == "llamaCpp"
+    llama = "Hy-MT3-1.8B-Q4_K_M.gguf" if args.live_model == "hyMT3" else "Hy-MT2-1.8B-Q4_K_M.gguf"
+    model = args.script_model or os.path.join(MODELS, llama if args.engine == "llamaCpp"
                                               else "hy-mt2-1.8b-8bit-mlx")
     target = args.target.split("-")[0]
     references, translations = [], []
@@ -434,6 +435,7 @@ def main():
     p.add_argument("--stability", type=float, default=0.5)
     p.add_argument("--voice", help="default: the source language's voice in SOURCES")
     p.add_argument("--recognizer", choices=["nemotron", "appleSpeech"], default="nemotron")
+    p.add_argument("--live-model", choices=["hyMT2", "hyMT3"], default="hyMT2", help="the live 1.8B on llama.cpp")
     p.add_argument("--engine", choices=["llamaCpp", "mlx"], default="llamaCpp", help="runtime for the Hy-MT2 models")
     p.add_argument("--vad", choices=["silero", "energy"], default="silero")
     p.add_argument("--lmstudio-url", default="http://localhost:1234")
@@ -456,7 +458,7 @@ def main():
         sys.exit("Build the app first: scripts/build-app.sh")
     subprocess.run(["pkill", "-x", "UniversalTranslator"], capture_output=True)
     names = args.passage or list(PASSAGES)
-    print(f"source={args.source} voice={args.voice} target={args.target} live={args.live} revision={args.revision} engine={args.engine} stability={args.stability} "
+    print(f"source={args.source} voice={args.voice} target={args.target} live={args.live} live_model={args.live_model} revision={args.revision} engine={args.engine} stability={args.stability} "
           f"vad={args.vad} turn={args.turn} recognizer={args.recognizer}")
     all_live, all_sentences, all_turns, revised, reviewed = [], [], [], 0, 0
     errors, ref_units, char_errors, ref_chars, references, translations, first = 0.0, 0, 0.0, 0, [], [], []

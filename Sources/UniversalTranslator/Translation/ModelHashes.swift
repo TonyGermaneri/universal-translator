@@ -6,6 +6,9 @@ extension LocalModel {
         "hy-mt2-1.8b-q4": [
             "Hy-MT2-1.8B-Q4_K_M.gguf": "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699",
         ],
+        "hy-mt3-1.8b-q4": [
+            "Hy-MT3-1.8B-Q4_K_M.gguf": "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
+        ],
         "hy-mt2-7b-q4": [
             "Hy-MT2-7B-Q4_K_M.gguf": "9f96256500f3fc1ab4d64336b58f52a949a95ad7516b0c229476eef782f9f77b",
         ],

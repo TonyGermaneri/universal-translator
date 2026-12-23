@@ -52,7 +52,7 @@ enum TranslatorKind: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .localLLM: return "Hy-MT2 1.8B (on-device translation LLM, steadiest)"
+        case .localLLM: return "Hy-MT 1.8B (on-device translation LLM, steadiest)"
         case .apple: return "Apple Translation (on-device, fastest)"
         case .appleIntelligence: return "Apple Intelligence model (on-device LLM)"
         case .lmStudio: return "LM Studio (or another OpenAI-compatible server)"
@@ -75,6 +75,22 @@ enum LocalEngine: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .llamaCpp: return "llama.cpp"
         case .mlx: return "MLX"
+        }
+    }
+}
+
+/// Which Hy-MT 1.8B the live translator runs on llama.cpp. Hy-MT3 (Tencent, November 2026, Apache-2.0) has Hy-MT2's
+/// architecture, special tokens and chat template; on the ja-JP scripts alone it scored chrF 66.8 against Hy-MT2
+/// 1.8B's 63.3 and the 7B's 66.2 (2026-12-22). Tencent publishes no MLX build, so the MLX engine keeps Hy-MT2.
+enum LiveModel: String, Codable, CaseIterable, Identifiable {
+    case hyMT2
+    case hyMT3
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .hyMT2: return "Hy-MT2 1.8B"
+        case .hyMT3: return "Hy-MT3 1.8B (newer, more accurate)"
         }
     }
 }
@@ -400,6 +416,8 @@ struct TranslationSettings: Codable, Equatable {
     var revision: RevisionBackend = .localLLMLarge
     /// Runtime for the on-device Hy-MT2 models.
     var localEngine: LocalEngine = .llamaCpp
+    /// The live 1.8B model on llama.cpp (settings saved before it existed decode as Hy-MT2).
+    var liveModel: LiveModel = .hyMT2
     /// Finished sentences passed to LLM translators as context.
     var contextSentences: Int = 4
     var customInstructions: String = ""

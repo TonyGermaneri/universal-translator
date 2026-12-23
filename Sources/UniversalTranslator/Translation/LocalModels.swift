@@ -87,6 +87,16 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         localName: "Hy-MT2-1.8B-Q4_K_M.gguf", bytes: 1_133_080_448
     )
 
+    /// Newer live translator: Tencent Hy-MT3 1.8B (Apache-2.0), 4-bit. Same architecture, tokens and chat template as
+    /// Hy-MT2 1.8B, so the same prompt and decoding (see `LiveModel`).
+    static let hyMT3Small = LocalModel(
+        id: "hy-mt3-1.8b-q4", name: "Hy-MT3 1.8B",
+        summary: "Tencent's newer live translation model: more accurate than Hy-MT2 1.8B, about the same speed and size.",
+        repository: "tencent/Hy-MT3-1.8B-GGUF", revision: "02969629feae5b30a9c084179517a5de188f8862",
+        files: ["Hy-MT3-1.8B-Q4_K_M.gguf"],
+        localName: "Hy-MT3-1.8B-Q4_K_M.gguf", bytes: 1_348_432_160
+    )
+
     /// Second-pass reviser: Tencent Hy-MT2 7B (Apache-2.0), 4-bit.
     static let hyMT2Large = LocalModel(
         id: "hy-mt2-7b-q4", name: "Hy-MT2 7B",
@@ -197,7 +207,8 @@ struct LocalModel: Identifiable, Equatable, Sendable {
 
     static func live(for settings: AppSettings) -> LocalModel {
         if settings.includesCroatian { return translateGemma }
-        return settings.translation.localEngine == .mlx ? hyMT2SmallMLX : hyMT2Small
+        if settings.translation.localEngine == .mlx { return hyMT2SmallMLX } // no MLX build of Hy-MT3
+        return settings.translation.liveModel == .hyMT3 ? hyMT3Small : hyMT2Small
     }
 
     static func reviser(for settings: AppSettings) -> LocalModel {
@@ -205,7 +216,7 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         return settings.translation.localEngine == .mlx ? hyMT2LargeMLX : hyMT2Large
     }
 
-    static let translationModels = [hyMT2Small, hyMT2Large, hyMT2SmallMLX, hyMT2LargeMLX, translateGemma]
+    static let translationModels = [hyMT2Small, hyMT3Small, hyMT2Large, hyMT2SmallMLX, hyMT2LargeMLX, translateGemma]
     static let speechModels = [sileroVAD, smartTurn]
     static let recognitionModels = [nemotronLatin, nemotronMultilingual]
     static let catalog = translationModels + speechModels + recognitionModels + [supertonic3]
