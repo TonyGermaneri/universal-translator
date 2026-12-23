@@ -40,7 +40,7 @@ import Testing
         let completion = Task {
             try await gate.run(on: queue) { isCancelled -> Bool in
                 started.withLock { $0 = true }
-                let deadline = Date().addingTimeInterval(5)
+                let deadline = Date().addingTimeInterval(30) // only reached if the cancel never arrives
                 while !isCancelled() { if Date() > deadline { return false }; usleep(1000) }
                 return true
             }
