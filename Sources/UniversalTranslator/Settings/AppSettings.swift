@@ -497,6 +497,9 @@ struct AppSettings: Codable, Equatable {
     /// Nemotron falls back to Apple Speech until its model is downloaded.
     var recognizer: SpeechRecognizerKind = .nemotron
     var targetLanguage: String = "ja"
+    /// Two-way captions (`TwoWayPair`): English speech is translated too, into the other language. Only with English
+    /// and a language two-way offers; otherwise captions stay one-way.
+    var twoWay = false
     var includesCroatian: Bool {
         [sourceLocale, targetLanguage].contains { Locale.Language(identifier: $0).languageCode?.identifier == "hr" }
     }

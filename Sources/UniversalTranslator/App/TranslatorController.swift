@@ -123,12 +123,19 @@ final class TranslatorController {
     }
 
     private func makeRecognizer() -> SpeechRecognizer {
-        let kind = Self.recognizer(chosen: settings.settings.recognizer,
-                                   nemotronReady: LocalModelStore.shared.isDownloaded(.nemotron(for: settings.settings.sourceLocale)),
+        let s = settings.settings
+        let kind = Self.recognizer(for: s, nemotronReady: LocalModelStore.shared.isDownloaded(.speech(for: s)),
                                    hasAppleModels: Platform.hasAppleModels)
         if #available(macOS 26, *), kind == .appleSpeech { return AppleRecognizer() }
         // Before macOS 26 Nemotron is the only recognizer; `checkRequiredModels()` made sure it's downloaded.
-        return NemotronRecognizer()
+        return NemotronRecognizer(twoWay: s.twoWayPair)
+    }
+
+    /// Nemotron for two-way captions (`checkRequiredModels()` made sure it's downloaded); otherwise
+    /// `recognizer(chosen:nemotronReady:hasAppleModels:)`.
+    nonisolated static func recognizer(for s: AppSettings, nemotronReady: Bool, hasAppleModels: Bool) -> SpeechRecognizerKind {
+        s.twoWayPair != nil ? .nemotron
+            : recognizer(chosen: s.recognizer, nemotronReady: nemotronReady, hasAppleModels: hasAppleModels)
     }
 
     /// Apple Speech when it's chosen or while Nemotron isn't downloaded, if the system has it; otherwise Nemotron.
@@ -139,19 +146,27 @@ final class TranslatorController {
     /// Before macOS 26 there's no Apple Speech or Translation to use while Nemotron or Hy-MT2 isn't downloaded, so
     /// listening needs them first.
     private func checkRequiredModels() throws {
-        guard !Platform.hasAppleModels else { return }
-        let missing = Self.requiredModels(for: settings.settings).filter { !LocalModelStore.shared.isDownloaded($0) }
-        if !missing.isEmpty { throw EngineError.modelsRequired(missing.map(\.name)) }
+        let missing = Self.modelsNeededToStart(for: settings.settings, hasAppleModels: Platform.hasAppleModels).filter { !LocalModelStore.shared.isDownloaded($0) }
+        guard let first = missing.first else { return }
+        if Platform.hasAppleModels { throw EngineError.twoWayModelRequired(first.name) }
+        throw EngineError.modelsRequired(missing.map(\.name))
     }
 
     /// The downloads listening needs where nothing can stand in for them (before macOS 26): Nemotron for the speech
     /// language, and the live Hy-MT2 model when it's the live translator.
     nonisolated static func requiredModels(for s: AppSettings) -> [LocalModel] {
-        var required: [LocalModel] = [.nemotron(for: s.sourceLocale)]
+        var required: [LocalModel] = [.speech(for: s)]
         if s.translation.backend == .localLLM || s.translation.backend.needsAppleModels {
             required.append(.live(for: s))
         }
         return required
+    }
+
+    /// The downloads listening can't start without: `requiredModels(for:)` before macOS 26; on macOS 26 only
+    /// Nemotron for two-way captions (Apple Speech can't stand in: it hears one language).
+    nonisolated static func modelsNeededToStart(for s: AppSettings, hasAppleModels: Bool) -> [LocalModel] {
+        if !hasAppleModels { return requiredModels(for: s) }
+        return s.twoWayPair != nil ? [.speech(for: s)] : []
     }
 
     private func closeEngine() async {
@@ -206,7 +221,7 @@ final class TranslatorController {
 
     /// Restarts listening when a setting that the running engine depends on changes.
     private func settingsChanged(_ old: AppSettings, _ new: AppSettings) {
-        if old.sourceLocale != new.sourceLocale || old.recognizer != new.recognizer {
+        if old.sourceLocale != new.sourceLocale || old.recognizer != new.recognizer || old.twoWayPair != new.twoWayPair {
             LocalModelStore.shared.selectSpeechModel(for: new)
         }
         if case .error = captions.status, !isListening { captions.status = .idle }
@@ -217,6 +232,7 @@ final class TranslatorController {
         let needsRestart = old.sourceLocale != new.sourceLocale
             || old.recognizer != new.recognizer
             || old.targetLanguage != new.targetLanguage
+            || old.twoWayPair != new.twoWayPair
             || old.inputDeviceUID != new.inputDeviceUID
             || old.audioSource != new.audioSource
             || old.sourceAppBundleID != new.sourceAppBundleID

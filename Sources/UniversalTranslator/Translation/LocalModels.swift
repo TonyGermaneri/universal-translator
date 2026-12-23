@@ -308,7 +308,7 @@ final class LocalModelStore: NeuralSpeechRendering {
     }
 
     func selectSpeechModel(for settings: AppSettings) {
-        selectedSpeechModel = settings.recognizer == .nemotron ? .nemotron(for: settings.sourceLocale) : nil
+        selectedSpeechModel = settings.listeningRecognizer == .nemotron ? .speech(for: settings) : nil
         updateSpeechPreload()
     }
 

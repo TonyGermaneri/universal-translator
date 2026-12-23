@@ -38,8 +38,8 @@ struct MemoryEstimate: Equatable {
 
     static func of(_ s: AppSettings, physicalMemory: Int64 = devicePhysicalMemory) -> MemoryEstimate {
         var parts = [Part(kind: .app, title: "Universal Translator", bytes: appBytes)]
-        if s.recognizer == .nemotron {
-            let model = LocalModel.nemotron(for: s.sourceLocale)
+        if s.listeningRecognizer == .nemotron {
+            let model = LocalModel.speech(for: s)
             let endpointing = (s.timing.neuralVAD ? LocalModel.sileroVAD.bytes : 0)
                 + (s.timing.smartTurn ? LocalModel.smartTurn.bytes : 0)
             parts.append(Part(kind: .speech, title: "Speech recognition: \(model.name)", bytes: model.bytes + endpointing))

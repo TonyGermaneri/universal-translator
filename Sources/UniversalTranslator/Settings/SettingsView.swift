@@ -128,10 +128,14 @@ struct GeneralSettings: View {
                 Note("Recognizes your speech on your Mac and translates it while you're still talking. Nothing leaves your Mac unless you pick a translator on another machine.")
             }
 
-            if !Platform.hasAppleModels, requiredModels.contains(where: { LocalModelStore.shared.state($0) != .ready }) {
+            if requiredModels.contains(where: { LocalModelStore.shared.state($0) != .ready }) {
                 Section("Before you start") {
                     ForEach(requiredModels) { ModelRow(model: $0, store: LocalModelStore.shared) }
-                    Note("Apple's built-in speech recognition and translation need macOS 26, so on this Mac these models do the work. Download them to start listening.")
+                    if Platform.hasAppleModels {
+                        Note("Two-way captions need NVIDIA Nemotron's multilingual speech model, which hears both languages at once. Download it to start listening.")
+                    } else {
+                        Note("Apple's built-in speech recognition and translation need macOS 26, so on this Mac these models do the work. Download them to start listening.")
+                    }
                 }
             }
 
@@ -141,11 +145,14 @@ struct GeneralSettings: View {
                 Picker("Recognizer", selection: $store.settings.recognizer) {
                     ForEach(SpeechRecognizerKind.selectable) { Text($0.title).tag($0) }
                 }
+                if store.settings.twoWayPair != nil, store.settings.recognizer == .appleSpeech {
+                    Note("Two-way captions use NVIDIA Nemotron, which hears both languages at once; Apple Speech is used for one-way captions.")
+                }
                 switch store.settings.recognizer {
                 case .appleSpeech:
                     Note("Built into macOS, no download. Its text arrives about once a second; when you pause, the last words are finalized right away.")
                 case .nemotron:
-                    let model = LocalModel.nemotron(for: store.settings.sourceLocale)
+                    let model = LocalModel.speech(for: store.settings)
                     ModelRow(model: model, store: LocalModelStore.shared)
                     if !LocalModelStore.shared.nemotron.state.isLoading {
                         NemotronPreparationView(showsResult: true)
@@ -238,6 +245,9 @@ struct GeneralSettings: View {
         }
     }
 
-    /// What listening needs before macOS 26, where there's no Apple Speech or Translation to fall back on.
-    private var requiredModels: [LocalModel] { TranslatorController.requiredModels(for: store.settings) }
+    /// What listening needs before macOS 26, where there's no Apple Speech or Translation to fall back on, and two-way
+    /// captions' speech model.
+    private var requiredModels: [LocalModel] {
+        TranslatorController.modelsNeededToStart(for: store.settings, hasAppleModels: Platform.hasAppleModels)
+    }
 }

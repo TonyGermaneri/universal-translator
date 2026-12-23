@@ -51,6 +51,39 @@ final class NemotronRecognizer: SpeechRecognizer {
         "qu-PE", "ay-BO", "gn-PY", "nah-MX", "mi-NZ", "haw-US", "sm-WS", "to-TO", "mt-MT",
     ]
 
+    /// For two-way captions, the pair it listens for (both languages in one stream); nil for one language.
+    private let twoWay: TwoWayPair?
+
+    init(twoWay: TwoWayPair? = nil) {
+        self.twoWay = twoWay
+    }
+
+    /// How a listening session runs the model.
+    struct Setup: Equatable {
+        var model: LocalModel
+        /// The language prompt: a locale, or "auto" (the model hears any of its languages).
+        var prompt: String
+        var defersTurnEnds: Bool
+        var resetsEveryTurn: Bool
+        var writesTraditional: Bool
+    }
+
+    /// One language: the speech locale's model and prompt (or the test hooks'). Two-way: the multilingual model on
+    /// its "auto" prompt, reset after every turn. Measured 2026-12-23 on mixed Japanese and English (scripts/evaluate.py
+    /// `--mixed`): CER 1.8 %, WER 1.6 %; without the reset, Japanese after English lost its start (CER 13.6 %). No
+    /// deferred turn ends: the reset completes each turn at once (Japanese loses no first words to it).
+    nonisolated static func setup(locale: String, twoWay: TwoWayPair?,
+                                  promptOverride: String? = LocalModel.nemotronPromptOverride,
+                                  resetsEveryTurn reset: Bool = resetsEveryTurn) -> Setup {
+        if let twoWay {
+            return Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false, resetsEveryTurn: true,
+                         writesTraditional: writesTraditional(twoWay.otherLocale))
+        }
+        return Setup(model: .nemotron(for: locale, promptOverride: promptOverride),
+                     prompt: promptOverride ?? modelLanguage(locale), defersTurnEnds: defersTurnEnds(locale) && !reset,
+                     resetsEveryTurn: reset, writesTraditional: writesTraditional(locale))
+    }
+
     private var feed: AsyncStream<Item>.Continuation?
     private var worker: Task<Void, Never>?
     private var resetWork: DispatchWorkItem?
@@ -65,7 +98,8 @@ final class NemotronRecognizer: SpeechRecognizer {
     }
 
     func prepare(locale identifier: String, contextualStrings: [String], status: @escaping (String) -> Void) async throws {
-        let model = LocalModel.nemotron(for: identifier)
+        let setup = Self.setup(locale: identifier, twoWay: twoWay)
+        let model = setup.model
         let store = LocalModelStore.shared
         guard store.isDownloaded(model) else { throw LocalModelError.notDownloaded(model.name) }
         if store.nemotron.state.isLoading { status("Loading \(model.name)…") }
@@ -75,7 +109,7 @@ final class NemotronRecognizer: SpeechRecognizer {
         try Task.checkCancellation()
         let manager = StreamingNemotronMultilingualAsrManager()
         try await manager.loadFromShared(shared)
-        await manager.setLanguage(LocalModel.nemotronPromptOverride ?? Self.modelLanguage(identifier))
+        await manager.setLanguage(setup.prompt)
         if !contextualStrings.isEmpty {
             await manager.setCustomVocabulary(contextualStrings.prefix(100).map { CustomVocabularyTerm(text: $0) })
         }
@@ -91,10 +125,10 @@ final class NemotronRecognizer: SpeechRecognizer {
         let fail: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor in self?.onError?(error) }
         }
-        let deferTurnEnds = Self.defersTurnEnds(identifier) && !Self.resetsEveryTurn, traditional = Self.writesTraditional(identifier)
+        DebugLog.write("NEMOTRON prompt \(setup.prompt) reset=\(setup.resetsEveryTurn) defer=\(setup.defersTurnEnds)")
         worker = Task.detached(priority: .userInitiated) {
-            await Self.run(manager: manager, items: stream, locale: identifier, deferTurnEnds: deferTurnEnds,
-                           traditional: traditional,
+            await Self.run(manager: manager, items: stream, locale: identifier, deferTurnEnds: setup.defersTurnEnds,
+                           resetsEveryTurn: setup.resetsEveryTurn, traditional: setup.writesTraditional,
                            emit: deliver, failed: fail)
         }
     }
@@ -134,7 +168,7 @@ final class NemotronRecognizer: SpeechRecognizer {
     /// token timings decide which characters were spoken before the turn ended (the speaker may already have
     /// resumed); otherwise the chunk is completed with silence at once.
     private nonisolated static func run(manager: StreamingNemotronMultilingualAsrManager, items: AsyncStream<Item>,
-                                        locale: String, deferTurnEnds: Bool, traditional: Bool, emit: @escaping @Sendable (RecognizerResult) -> Void,
+                                        locale: String, deferTurnEnds: Bool, resetsEveryTurn: Bool, traditional: Bool, emit: @escaping @Sendable (RecognizerResult) -> Void,
                                         failed: @escaping @Sendable (Error) -> Void) async {
         let chunkSamples = await manager.config.chunkSamples
         var fed = 0.0              // seconds of real audio received
@@ -227,7 +261,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     let waiting = pendingEnd?.endOfSpeech
                     pendingEnd = nil
                     await finishTurn(endOfSpeech: endOfSpeech ?? waiting, since: started, timed: false)
-                    if Self.resetsEveryTurn, endOfSpeech != nil { try await resetStream() }
+                    if resetsEveryTurn, endOfSpeech != nil { try await resetStream() }
                 case .flushTurn(let turn):
                     guard let end = pendingEnd, end.turn == turn else { break }
                     pendingEnd = nil
