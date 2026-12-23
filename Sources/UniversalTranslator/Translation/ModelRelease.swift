@@ -33,6 +33,15 @@ enum ModelRelease: Equatable {
         return listening ? .secondPass : .all
     }
 
+    /// Whether a start or settings change may load an on-device second pass: not while macOS reports pressure. The
+    /// response to pressure fires when the level changes, so re-enabling the 7B during a warning kept it loaded.
+    static func allowsSecondPass(_ level: MemoryPressureLevel) -> Bool { level == .normal }
+
+    /// The models to keep after the translators are set up: the ones they run on, nothing else.
+    static func inUse(live: LocalModel?, reviser: LocalModel?) -> [LocalModel] {
+        [live, reviser].compactMap { $0 }
+    }
+
     /// The second-pass model whose memory can be freed: an on-device model the live translator doesn't also use.
     static func freeableSecondPass(reviser: LocalModel?, live: LocalModel?) -> LocalModel? {
         guard let reviser, reviser != live else { return nil }
@@ -96,7 +105,12 @@ final class MemoryPressureMonitor {
     private let read: () -> MemoryPressureLevel
     private let onChange: @MainActor (MemoryPressureLevel) -> Void
     private var last: MemoryPressureLevel = .normal
+    /// Set by the test hook: the level stays this for the rest of the run, whatever macOS reports.
+    private var faked: MemoryPressureLevel?
     private var timer: Task<Void, Never>?
+
+    /// The level as last read (what a new start or settings change has to respect).
+    var level: MemoryPressureLevel { last }
 
     init(read: @escaping () -> MemoryPressureLevel = MemoryPressureMonitor.systemLevel, polling: Bool = true,
          onChange: @escaping @MainActor (MemoryPressureLevel) -> Void) {
@@ -110,20 +124,25 @@ final class MemoryPressureMonitor {
                 }
             }
         }
-        // Test hook: `UT_MEMORY_PRESSURE_AT=<seconds>[:warning|critical]` reports pressure that long after launch
-        // (simulating it system-wide needs root).
+        // Test hook: `UT_MEMORY_PRESSURE_AT=<seconds>[:warning|critical]` reports pressure that long after launch and
+        // keeps it for the rest of the run (simulating it system-wide needs root).
         if let spec = ProcessInfo.processInfo.environment["UT_MEMORY_PRESSURE_AT"] {
             let parts = spec.split(separator: ":")
             if let delay = parts.first.flatMap({ Double($0) }) {
                 let level = parts.count > 1 ? MemoryPressureLevel(rawValue: String(parts[1])) ?? .warning : .warning
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { onChange(level) } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.faked = level
+                        self?.poll()
+                    }
+                }
             }
         }
     }
 
     /// Reads the level and reports it if it changed since the last read.
     func poll() {
-        let level = read()
+        let level = faked ?? read()
         guard level != last else { return }
         last = level
         onChange(level)

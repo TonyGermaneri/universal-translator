@@ -486,16 +486,24 @@ final class LocalModelStore: NeuralSpeechRendering {
     /// and freeing has once taken over 10 s (at quit), so it's done off the main thread.
     func unload(_ model: LocalModel, reason: String) {
         guard let runner = runners.removeValue(forKey: model.id) else { return }
-        if reason == "pressure" { releasedForMemory = model }
         DebugLog.write("MEMORY released \(model.id) (\(reason))")
         log.info("Released \(model.name, privacy: .public) (\(reason, privacy: .public))")
         Task.detached(priority: .utility) { runner.close() }
     }
 
-    /// Frees every translation model (the speech models stay: Nemotron's Core ML load is slow, see NemotronPreloader).
-    func unloadTranslationModels(reason: String) {
-        loadedTranslationModels.forEach { unload($0, reason: reason) }
+    /// Frees every translation model in memory except `keep` (the speech models stay: Nemotron's Core ML load is
+    /// slow, see NemotronPreloader). Models stayed loaded after the settings stopped using them: on 2026-12-22 the
+    /// 1.8B and 7B (5.5 GB) were held with the live translator switched to None. `pausedSecondPass`: the second pass
+    /// dropped for memory, which Settings names if it's among those freed.
+    func unloadTranslationModels(except keep: [LocalModel] = [], reason: String, pausedSecondPass: LocalModel? = nil) {
+        for model in loadedTranslationModels where !keep.contains(model) {
+            if model == pausedSecondPass { releasedForMemory = model }
+            unload(model, reason: reason)
+        }
     }
+
+    /// The second pass wasn't loaded because macOS was short of memory (Settings says so until it loads again).
+    func secondPassPausedForMemory(_ model: LocalModel) { releasedForMemory = model }
 
     /// Test hook: puts a runner in memory as if `model` had been loaded.
     func adopt(_ runner: any CompletionRunner, for model: LocalModel) { runners[model.id] = runner }

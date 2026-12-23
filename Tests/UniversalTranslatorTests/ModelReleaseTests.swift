@@ -127,16 +127,71 @@ private final class FakeRunner: CompletionRunner {
         #expect(IdleRelease.delayDescription == "90 s")
     }
 
-    @Test func unloadingClosesOnlyThatModelsRunner() async throws {
+    @Test func pressureKeepsOnlyTheModelsInUse() async throws {
         let store = LocalModelStore()
         let small = FakeRunner(), large = FakeRunner()
         store.adopt(small, for: .hyMT2Small)
         store.adopt(large, for: .hyMT2Large)
-        store.unload(.hyMT2Large, reason: "pressure")
+        store.unloadTranslationModels(except: [.hyMT2Small], reason: "pressure", pausedSecondPass: .hyMT2Large)
         #expect(store.loadedTranslationModels == [.hyMT2Small])
         #expect(store.releasedForMemory == .hyMT2Large)
         try await waitUntil { large.closed }
         #expect(!small.closed)
+    }
+
+    /// 2026-12-22, on a call: the live translator switched to None left the 1.8B and 7B loaded (5.5 GB) and macOS's
+    /// warning freed nothing, because the second pass wasn't running. Pressure frees what isn't in use, and Settings
+    /// names only a second pass that was actually dropped.
+    @Test func modelsNoLongerInUseAreFreedWithoutSayingTheSecondPassPaused() async throws {
+        let store = LocalModelStore()
+        let small = FakeRunner(), large = FakeRunner()
+        store.adopt(small, for: .hyMT2Small)
+        store.adopt(large, for: .hyMT2Large)
+        store.unloadTranslationModels(except: [], reason: "pressure", pausedSecondPass: nil)
+        #expect(store.loadedTranslationModels.isEmpty)
+        #expect(store.releasedForMemory == nil)
+        try await waitUntil { small.closed && large.closed }
+    }
+
+    @Test func onlyTheTranslatorsModelsAreKept() {
+        #expect(ModelRelease.inUse(live: .hyMT2Small, reviser: .hyMT2Large) == [.hyMT2Small, .hyMT2Large])
+        #expect(ModelRelease.inUse(live: .hyMT2Small, reviser: nil) == [.hyMT2Small])
+        #expect(ModelRelease.inUse(live: nil, reviser: nil) == [], "no live translator: nothing to keep")
+    }
+
+    @Test func noSecondPassIsLoadedUnderPressure() {
+        #expect(ModelRelease.allowsSecondPass(.normal))
+        #expect(!ModelRelease.allowsSecondPass(.warning))
+        #expect(!ModelRelease.allowsSecondPass(.critical))
+    }
+
+    @Test func theMonitorRemembersTheLevel() {
+        var levels: [MemoryPressureLevel] = [.warning, .warning, .normal]
+        let monitor = MemoryPressureMonitor(read: { levels.removeFirst() }, polling: false) { _ in }
+        #expect(monitor.level == .normal)
+        monitor.poll()
+        #expect(monitor.level == .warning)
+        monitor.poll()
+        #expect(monitor.level == .warning, "a level that didn't change was forgotten")
+        monitor.poll()
+        #expect(monitor.level == .normal)
+    }
+
+    @Test func noSecondPassIsEstimatedWithoutALiveTranslator() {
+        var s = AppSettings()
+        s.translation.revision = .localLLMLarge
+        s.translation.backend = .localLLM
+        #expect(MemoryEstimate.of(s).parts.contains { $0.kind == .secondPass })
+        s.translation.backend = .none
+        #expect(!MemoryEstimate.of(s).parts.contains { $0.kind == .secondPass },
+                "the estimate counted a second pass that doesn't run")
+    }
+
+    @Test func theTranslationTestHookReadsEachChange() {
+        let changes = AppController.translationChanges("25:none,localLLMLarge;40.5:localLLM,off;9:bogus,off;x:localLLM,off")
+        #expect(changes.map(\.at) == [25, 40.5])
+        #expect(changes.map(\.backend) == [.none, .localLLM])
+        #expect(changes.map(\.revision) == [.localLLMLarge, .off])
     }
 
     @Test func unloadingEverythingClosesEveryRunner() async throws {

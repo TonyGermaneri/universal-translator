@@ -75,7 +75,8 @@ final class LiveTranslationController {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     /// Builds translators and the policy from settings. Throws if the live translator can't be used.
-    func configure() async throws {
+    /// `secondPassAllowed`: false while macOS reports memory pressure; an on-device second pass isn't loaded then.
+    func configure(secondPassAllowed: Bool = true) async throws {
         generation += 1
         let s = settings.settings
         let source = LanguageNames.translationLanguage(fromLocale: s.sourceLocale)
@@ -126,6 +127,11 @@ final class LiveTranslationController {
         translatedLanguage = backend == .none ? nil : s.targetLanguage
 
         reviser = nil
+        if !secondPassAllowed, revision == .localLLMLarge || revision == .localLLMSmall {
+            DebugLog.write("REVISE off: memory pressure at start")
+            if backend != .none { models.secondPassPausedForMemory(revision == .localLLMLarge ? large : small) }
+            revision = .off
+        }
         if backend != .none {
             let candidate: SentenceTranslator? = switch revision {
             case .off: nil
@@ -153,10 +159,19 @@ final class LiveTranslationController {
             }
         }
 
+        // Free what these choices don't use (a model from earlier settings stayed loaded until 90 s after Stop).
+        models.unloadTranslationModels(except: modelsInUse, reason: "unused")
+
         policy = SimulPolicy(profile: profile, prefixForcing: live.supportsPrefix)
         policy.historyLimit = max(0, s.translation.contextSentences)
         revisionPolicy = RevisionPolicy()
         reset()
+    }
+
+    /// The on-device models the live translator and the second pass run on.
+    var modelsInUse: [LocalModel] {
+        ModelRelease.inUse(live: (live as? LocalLLMTranslator)?.localModel,
+                           reviser: (reviser as? LocalLLMTranslator)?.localModel)
     }
 
     /// The engine reports the sentence in progress (stable source only) on every tick. `speechEndedAgo`: for a

@@ -53,10 +53,14 @@ final class TranslatorController {
 
     private func memoryPressure(_ level: MemoryPressureLevel) {
         DebugLog.write("MEMORY pressure \(level.rawValue)")
+        log.info("Memory pressure: \(level.rawValue, privacy: .public)")
         switch ModelRelease.onPressure(level, listening: isListening) {
         case .none: break
         case .secondPass:
-            if let model = translation.dropSecondPass() { LocalModelStore.shared.unload(model, reason: "pressure") }
+            // Everything but the live model: also any model loaded but no longer used.
+            let secondPass = translation.dropSecondPass()
+            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse, reason: "pressure",
+                                                           pausedSecondPass: secondPass)
         case .all:
             idleRelease.listeningStarted() // nothing left for the timer to do
             releaseModels(reason: "pressure")
@@ -107,7 +111,7 @@ final class TranslatorController {
     private func startEngine() async throws {
         captions.status = .preparing("Preparing translation…")
         try checkRequiredModels()
-        try await translation.configure()
+        try await translation.configure(secondPassAllowed: ModelRelease.allowsSecondPass(pressure?.level ?? .normal))
         try Task.checkCancellation()
         let recognizer = makeRecognizer()
         DebugLog.write("RECOGNIZER \(recognizer.name)")

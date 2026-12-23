@@ -50,6 +50,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             if let delay = ProcessInfo.processInfo.environment["UT_STOP_AT"].flatMap(Double.init) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.controller.stop() }
             }
+            // Test hook: "25:none,localLLMLarge;40:localLLM,off" changes the live translator and second pass at
+            // those seconds after launch, as Settings would while listening.
+            for change in Self.translationChanges(ProcessInfo.processInfo.environment["UT_TRANSLATION_AT"] ?? "") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + change.at) { [weak self] in
+                    self?.settings.settings.translation.backend = change.backend
+                    self?.settings.settings.translation.revision = change.revision
+                }
+            }
         } else if !settings.settings.hasCompletedFirstRun {
             settings.settings.hasCompletedFirstRun = true
             openSettings()
@@ -217,6 +225,19 @@ final class AppController: NSObject, NSApplicationDelegate {
             try text.write(to: url, atomically: true, encoding: .utf8)
         } catch {
             NSAlert(error: error).runModal()
+        }
+    }
+
+    /// `UT_TRANSLATION_AT`: "<seconds>:<live translator>,<second pass>" entries separated by ";". Unknown names are
+    /// skipped.
+    nonisolated static func translationChanges(_ spec: String) -> [(at: Double, backend: TranslatorKind, revision: RevisionBackend)] {
+        spec.split(separator: ";").compactMap { entry in
+            let parts = entry.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, let at = Double(parts[0]) else { return nil }
+            let names = parts[1].split(separator: ",")
+            guard names.count == 2, let backend = TranslatorKind(rawValue: String(names[0])),
+                  let revision = RevisionBackend(rawValue: String(names[1])) else { return nil }
+            return (at, backend, revision)
         }
     }
 }

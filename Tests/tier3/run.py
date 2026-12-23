@@ -19,6 +19,8 @@ checks behind the macOS 15 port and the Dock icon.
   memory_pressure  macOS memory pressure while listening frees the 7B; captions go on with the 1.8B
   memory_squeeze   the same with real pressure: memory taken from macOS until it warns (only with --squeeze: the
                    Mac swaps for a few seconds)
+  memory_reconfigure  Settings changed while listening free the models the new choices don't use
+  memory_pressure_reenable  turning the 7B back on under pressure doesn't load it
   system_audio     a tapped process (UT_TAP_PID), launched with `open` so the app asks for its own permission
   mic              the real microphone hearing speech the Mac says aloud (only with --speaker: it plays out loud)
 
@@ -842,6 +844,42 @@ def test_memory_squeeze(work, args):
             f"{swapped / 2 ** 20:.0f} MB swapped by then")
 
 
+def test_memory_reconfigure(work, args):
+    """2026-12-22, on a real call: with the live translator switched to None mid-session, the 1.8B and 7B stayed
+    loaded (5.5 GB) though nothing used them, so macOS's warning freed nothing. Settings changed while listening now
+    free what the new choices don't use (UT_TRANSLATION_AT changes them as Settings would)."""
+    pid, log, _ = listening_with_both_models(work, "memory-reconfigure", UT_TRANSLATION_AT="25:none,localLLMLarge")
+    peak = resident(pid)
+    assert wait_for(log, rf"MEMORY released {SMALL_ID} \(unused\)", 40), "the 1.8B stayed loaded with no live translator"
+    assert wait_for(log, rf"MEMORY released {LARGE_ID} \(unused\)", 5), \
+        "the 7B stayed loaded with no live translator (there's no second pass without one)"
+    time.sleep(3)  # llama.cpp frees off the main thread
+    after = resident(pid)
+    quit_app()
+    models = sum(os.path.getsize(os.path.join(MODELS, f)) for f in (LIVE["llamaCpp"][1], LARGE[1]))
+    assert peak - after >= 0.8 * models, \
+        f"resident memory {peak / 2 ** 30:.1f} → {after / 2 ** 30:.1f} GB; the models are {models / 2 ** 30:.1f} GB"
+    return f"{peak / 2 ** 30:.1f} → {after / 2 ** 30:.1f} GB after switching the live translator to None"
+
+
+def test_memory_pressure_reenable(work, args):
+    """The response to pressure fires when the level changes, so turning the second pass off and on during a warning
+    loaded the 7B again and kept it. Now a start or settings change under pressure doesn't load it."""
+    pid, log, _ = listening_with_both_models(work, "memory-reenable", UT_MEMORY_PRESSURE_AT="20:warning",
+                                             UT_TRANSLATION_AT="28:localLLM,off;36:localLLM,localLLMLarge")
+    assert wait_for(log, rf"MEMORY released {LARGE_ID} \(pressure\)", 40), "pressure didn't free the 7B"
+    assert wait_for(log, r"REVISE off: memory pressure at start", 30), \
+        "turning the second pass back on under pressure didn't hold the 7B back"
+    time.sleep(5)
+    text = open(log, encoding="utf-8").read()
+    quit_app()
+    released = log_time(text, rf"MEMORY released {LARGE_ID}")
+    reloads = [float(t) for t in re.findall(rf"^\[ *([\d.]+)\] MEMORY loaded {LARGE_ID}", text, re.M) if float(t) > released]
+    assert not reloads, f"the 7B loaded again at {reloads[0]:.1f} s under pressure"
+    assert re.search(rf"MEMORY loaded {SMALL_ID}|^\[ *[\d.]+\] LIVE", text, re.M), "live captions stopped"
+    return f"7B freed at {released:.0f} s and not loaded again when the second pass was turned back on"
+
+
 def test_engine_llamacpp(work, args):
     return engine("llamaCpp", work, args)
 
@@ -912,7 +950,8 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
          ("to_english_mlx", test_to_english_mlx), ("second_pass", test_second_pass),
          ("memory_release", test_memory_release), ("memory_pressure", test_memory_pressure),
-         ("memory_squeeze", test_memory_squeeze),
+         ("memory_squeeze", test_memory_squeeze), ("memory_reconfigure", test_memory_reconfigure),
+         ("memory_pressure_reenable", test_memory_pressure_reenable),
          ("system_audio", test_system_audio), ("mic", test_mic)]
 
 
