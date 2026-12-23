@@ -119,7 +119,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private var statusLine: String {
         let s = app.settings.settings
-        let pair = "\(LanguageNames.name(Locale(identifier: s.sourceLocale).language.languageCode?.identifier ?? s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))"
+        let pair = s.twoWayPair?.title ?? "\(LanguageNames.name(Locale(identifier: s.sourceLocale).language.languageCode?.identifier ?? s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))"
         switch app.captions.status {
         case .idle: return "Idle · \(pair)"
         case .preparing(let m): return m

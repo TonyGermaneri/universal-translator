@@ -7,6 +7,8 @@ final class TranslatorController {
     let settings: SettingsStore
     let captions: CaptionStore
     let translation: LiveTranslationController
+    /// Two-way captions' other direction ("Translate to" → "I speak"); unused for one-way captions.
+    let reverseTranslation: LiveTranslationController
     let speech: SpeechOutput
     private let log = Logger(subsystem: "UniversalTranslator", category: "controller")
 
@@ -28,6 +30,7 @@ final class TranslatorController {
         self.captions = captions
         speech = SpeechOutput(settings: settings)
         translation = LiveTranslationController(captions: captions, settings: settings)
+        reverseTranslation = LiveTranslationController(captions: captions, settings: settings)
         translation.onFinalTranslation = { [weak self] text, language in
             guard let self, self.transition == nil, self.captions.status == .listening else { return }
             self.speech.speakTranslation(text, language: language)
@@ -47,6 +50,7 @@ final class TranslatorController {
             await transition?.value
             guard !isListening else { return }
             translation.releaseTranslators()
+            reverseTranslation.releaseTranslators()
             LocalModelStore.shared.unloadTranslationModels(reason: reason)
         }
     }
@@ -59,8 +63,9 @@ final class TranslatorController {
         case .secondPass:
             // Everything but the live model: also any model loaded but no longer used.
             let secondPass = translation.dropSecondPass()
-            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse, reason: "pressure",
-                                                           pausedSecondPass: secondPass)
+            let reverseSecondPass = reverseTranslation.dropSecondPass()
+            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse + reverseTranslation.modelsInUse,
+                                                           reason: "pressure", pausedSecondPass: secondPass ?? reverseSecondPass)
         case .all:
             idleRelease.listeningStarted() // nothing left for the timer to do
             releaseModels(reason: "pressure")
@@ -70,7 +75,7 @@ final class TranslatorController {
     /// A transcript file per listening session (start to stop; pauses and engine restarts don't split it).
     private func beginTranscript(_ s: AppSettings) {
         guard s.saveTranscript else { return }
-        transcript.begin(languages: "\(LanguageNames.name(s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))")
+        transcript.begin(languages: s.twoWayPair?.title ?? "\(LanguageNames.name(s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))")
     }
 
     func toggle() {
@@ -111,11 +116,24 @@ final class TranslatorController {
     private func startEngine() async throws {
         captions.status = .preparing("Preparing translation…")
         try checkRequiredModels()
-        try await translation.configure(secondPassAllowed: ModelRelease.allowsSecondPass(pressure?.level ?? .normal))
+        let secondPassAllowed = ModelRelease.allowsSecondPass(pressure?.level ?? .normal)
+        let captioning: LiveCaptioning
+        if let pair = settings.settings.twoWayPair {
+            // Two-way: a controller per direction, sharing the loaded models.
+            let directions = LiveTranslationController.Direction.both(pair, settings: settings.settings)
+            try await translation.configure(secondPassAllowed: secondPassAllowed, direction: directions.forward)
+            try await reverseTranslation.configure(secondPassAllowed: secondPassAllowed, direction: directions.reverse)
+            captioning = TwoWayRouter(pair: pair, forward: translation, reverse: reverseTranslation)
+            DebugLog.write("TWOWAY \(pair.title)")
+        } else {
+            try await translation.configure(secondPassAllowed: secondPassAllowed)
+            reverseTranslation.releaseTranslators()
+            captioning = translation
+        }
         try Task.checkCancellation()
         let recognizer = makeRecognizer()
         DebugLog.write("RECOGNIZER \(recognizer.name)")
-        let engine = SpeechPipeline(settings: settings, captions: captions, translation: translation,
+        let engine = SpeechPipeline(settings: settings, captions: captions, translation: captioning,
                                     recognizer: recognizer, microphoneMuted: speech.microphoneMuted)
         self.engine = engine
         try await engine.start()

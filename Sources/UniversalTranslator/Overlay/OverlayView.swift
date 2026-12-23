@@ -134,7 +134,7 @@ struct CaptionBox: View {
         var kind: Kind
     }
 
-    private var paragraph: ArraySlice<CaptionStore.Sentence> { captions.paragraph }
+    private var paragraph: ArraySlice<CaptionStore.Sentence> { captions.displayedParagraph }
 
     /// The paragraph as styled runs, in reading order.
     private func runs(now: Date) -> [Run] {

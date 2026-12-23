@@ -74,11 +74,37 @@ final class LiveTranslationController {
 
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
-    /// Builds translators and the policy from settings. Throws if the live translator can't be used.
-    /// `secondPassAllowed`: false while macOS reports memory pressure; an on-device second pass isn't loaded then.
-    func configure(secondPassAllowed: Bool = true) async throws {
+    /// Two-way captions (`TwoWayRouter`): the direction a controller translates. One-way captions have none: the
+    /// settings' own languages.
+    struct Direction: Equatable {
+        var sourceLocale: String
+        var targetLanguage: String
+        /// The glossary is written for the settings' own direction, so the reverse goes without it.
+        var usesGlossary: Bool
+        /// Spoken in the "Translate to" language: its captions show swapped (`CaptionStore.Sentence.isReverse`).
+        var isReverse: Bool
+
+        /// "I speak" → "Translate to", and back.
+        static func both(_ pair: TwoWayPair, settings s: AppSettings) -> (forward: Direction, reverse: Direction) {
+            (Direction(sourceLocale: s.sourceLocale, targetLanguage: s.targetLanguage, usesGlossary: true, isReverse: false),
+             Direction(sourceLocale: pair.locale(pair.spokenSide.opposite), targetLanguage: pair.language(pair.spokenSide),
+                       usesGlossary: false, isReverse: true))
+        }
+    }
+    private var direction: Direction?
+
+    /// Builds translators and the policy from settings (and `direction`'s languages, for two-way captions). Throws if
+    /// the live translator can't be used. `secondPassAllowed`: false while macOS reports memory pressure; an
+    /// on-device second pass isn't loaded then.
+    func configure(secondPassAllowed: Bool = true, direction: Direction? = nil) async throws {
         generation += 1
-        let s = settings.settings
+        self.direction = direction
+        var s = settings.settings
+        if let direction {
+            s.sourceLocale = direction.sourceLocale
+            s.targetLanguage = direction.targetLanguage
+            if !direction.usesGlossary { s.translation.glossary = [] }
+        }
         let source = LanguageNames.translationLanguage(fromLocale: s.sourceLocale)
         let target = Locale.Language(identifier: s.targetLanguage)
         let sourceName = LanguageNames.name(source.minimalIdentifier)
@@ -184,7 +210,7 @@ final class LiveTranslationController {
         guard !sentence.tokens.isEmpty else { return }
         latest = sentence
         latestSpeechEnd = speechEnd
-        captions.currentSentence(source: sentence.text)
+        captions.currentSentence(source: sentence.text, isReverse: direction?.isReverse ?? false)
         metrics.sourceSeen(at: now)
         if let ago = speechEndedAgo { metrics.speechEnded(at: now - ago) }
         pump()
@@ -222,6 +248,29 @@ final class LiveTranslationController {
         reviser = nil
         reset()
     }
+
+    /// Two-way: the sentence in progress turned out to be in the other language, and the other direction's controller
+    /// takes it over (caption included). Earlier sentences, their second pass and the context stay.
+    func abandonCurrent() {
+        preemptRevision()
+        generation += 1
+        latest = nil
+        latestSpeechEnd = nil
+        inFlight = nil
+        finalTokens = [:]
+        finalSpeechEnds = [:]
+        fragmentRequests = []
+        policy.reset()
+        metrics = SentenceMetrics()
+    }
+
+    /// Two-way: the other direction has live captions to show; a running second pass waits for the next pause.
+    func yieldSecondPass() {
+        preemptRevision()
+    }
+
+    /// A sentence is in progress: being translated, or waiting for its final translation.
+    var hasSentenceInProgress: Bool { latest != nil || inFlight != nil }
 
     /// True while a final request is outstanding or queued (used to drain on stop).
     var isBusy: Bool { inFlight != nil }
@@ -295,7 +344,7 @@ final class LiveTranslationController {
 
     private func apply(_ outcome: SimulOutcome, request: SimulRequest) {
         if let finished = outcome.finished {
-            let id = captions.sentence(forFinishing: finished.source)
+            let id = captions.sentence(forFinishing: finished.source, isReverse: direction?.isReverse ?? false)
             metrics.display(outcome.display, at: now)
             captions.finishCurrent(source: finished.source, translation: finished.translation,
                                    replaced: outcome.replacedCommitted, speechEnd: finalSpeechEnds.removeValue(forKey: request.id))
