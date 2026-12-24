@@ -63,6 +63,20 @@ let package = Package(
             url: "https://github.com/ggml-org/llama.cpp/releases/download/b11552/llama-b11552-xcframework.zip",
             checksum: "ac195b4693da8e250ed778bc66a137912b912c0a6733f9c3e52153d7258172b8"
         ),
+        // whisper.cpp (prebuilt, Metal) for the second listening pass. Its framework carries its own ggml, as llama's
+        // does; the app calls only whisper_* and llama_* functions, so each library keeps to its own copy (tier2
+        // checks the binary's bindings and runs both in the built app).
+        .binaryTarget(
+            name: "whisper",
+            url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-b5907-xcframework.zip",
+            checksum: "2482ad38f3c8f25a0521d284c9ad3e5838aaa812f57c936f32624b9b7b1bc36c"
+        ),
+        // Swift wrapper around whisper.cpp: model loading and one-shot transcription of a finished turn.
+        .target(
+            name: "LocalASR",
+            dependencies: ["whisper"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         // Swift wrapper around llama.cpp: model loading, prompt-cache reuse, greedy decoding.
         .target(
             name: "LocalLLM",
@@ -83,7 +97,7 @@ let package = Package(
         // The macOS app: audio capture, speech engines, translation backends, overlay, settings UI.
         .executableTarget(
             name: "UniversalTranslator",
-            dependencies: ["TranslatorCore", "LocalLLM", "LocalMLX", .product(name: "FluidAudio", package: "FluidAudio")],
+            dependencies: ["TranslatorCore", "LocalLLM", "LocalMLX", "LocalASR", .product(name: "FluidAudio", package: "FluidAudio")],
             swiftSettings: appSettings
         ),
         // The libraries the iOS app's Xcode project links, as one product: the project compiles the app's shared

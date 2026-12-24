@@ -104,11 +104,27 @@ else
     [[ -z "$missing" ]] && pass "every strongly linked system framework exists on this macOS" \
         || fail "strongly linked frameworks missing on this macOS:$missing"
 
-    llama="$app/Contents/Frameworks/llama.framework/llama"
-    lminos="$(vtool -show-build "$llama" 2>/dev/null | awk '/minos/ {print $2; exit}')"
-    if [[ -z "$lminos" ]]; then fail "llama.framework missing from the app"
-    elif [[ "$(printf '%s\n%s\n' "$lminos" "$floor" | sort -V | tail -1)" == "$floor" ]]; then pass "llama.framework deployment target $lminos"
-    else fail "llama.framework needs macOS $lminos"; fi
+    for framework in llama whisper; do
+        lib="$app/Contents/Frameworks/$framework.framework/$framework"
+        lminos="$(vtool -show-build "$lib" 2>/dev/null | awk '/minos/ {print $2; exit}')"
+        if [[ -z "$lminos" ]]; then fail "$framework.framework missing from the app"
+        elif [[ "$(printf '%s\n%s\n' "$lminos" "$floor" | sort -V | tail -1)" == "$floor" ]]; then pass "$framework.framework deployment target $lminos"
+        else fail "$framework.framework needs macOS $lminos"; fi
+    done
+
+    # llama.framework and whisper.framework each carry their own ggml (different versions, the same exported names).
+    # Each library's calls stay inside it; the app itself must call only llama_* and whisper_* functions, each bound to
+    # its own framework: a ggml_* call from the app would be bound to whichever framework the linker saw first.
+    imports="$(dyld_info -arch arm64 -imports "$bin" 2>/dev/null)"
+    shared="$(grep -cE '^ +0x[0-9A-F]+ +_(ggml|gguf)_' <<< "$imports")"
+    misbound="$(grep -E '^ +0x[0-9A-F]+ +_(llama|whisper)_' <<< "$imports" \
+        | awk '{ lib = $4; gsub(/[()]/, "", lib); split($2, p, "_"); if (p[2] != lib) print $2 " from " lib }')"
+    nllama="$(grep -cE '^ +0x[0-9A-F]+ +_llama_.*\(from llama\)' <<< "$imports")"
+    nwhisper="$(grep -cE '^ +0x[0-9A-F]+ +_whisper_.*\(from whisper\)' <<< "$imports")"
+    if (( shared > 0 )); then fail "the app calls $shared ggml/gguf functions directly (ambiguous between llama's and whisper's ggml)"
+    elif [[ -n "$misbound" ]]; then fail "functions bound to the wrong framework: $(tr '\n' ' ' <<< "$misbound")"
+    elif (( nllama == 0 || nwhisper == 0 )); then fail "the app doesn't call into both frameworks ($nllama llama, $nwhisper whisper functions)"
+    else pass "no ggml functions called from the app; $nllama llama and $nwhisper whisper functions each bound to their own framework"; fi
 
     # MLX's shaders: only xcodebuild compiles them (with the Metal toolchain); without them MLX stops at load.
     if find "$app/Contents/Resources" -path '*Cmlx*.bundle*' -name default.metallib 2>/dev/null | grep -q .; then
@@ -135,6 +151,37 @@ else
     [[ "$version" == "$release" ]] && pass "marketing version $release" || fail "expected marketing version $release, found $version"
     cmp -s Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns" \
         && pass "bundled icon matches the source artwork" || fail "bundled icon differs from Resources/AppIcon.icns"
+fi
+
+# --- both engines in the built app: llama.cpp (translation) and whisper.cpp (second listening pass) loaded into one
+# process, each alone and then both at once, on the GPU (UT_ENGINE_SELFTEST). Needs a Whisper model and a 1.8B
+# translation model; skipped while a copy of the app runs (it would compete for memory and the GPU).
+models="$HOME/Library/Application Support/Universal Translator/Models"
+whisper_model="${UT_WHISPER_MODEL:-}"
+for candidate in "$models"/ggml-large-v3-turbo*.bin "$HOME/ut-eval-models/ggml-large-v3-turbo.bin"; do
+    [[ -z "$whisper_model" && -f "$candidate" ]] && whisper_model="$candidate"
+done
+llm_model=""
+for candidate in "$models/Hy-MT3-1.8B-Q4_K_M.gguf" "$models/Hy-MT2-1.8B-Q4_K_M.gguf"; do
+    [[ -z "$llm_model" && -f "$candidate" ]] && llm_model="$candidate"
+done
+if [[ ! -x "$bin" ]]; then skip "both engines in one process (no app)"
+elif [[ -z "$whisper_model" || -z "$llm_model" ]]; then
+    skip "both engines in one process (needs a Whisper large-v3-turbo model and Hy-MT3 or Hy-MT2 1.8B; set UT_WHISPER_MODEL)"
+elif pgrep -x UniversalTranslator >/dev/null; then skip "both engines in one process (a copy of the app is running)"
+else
+    work="$(mktemp -d)"
+    say -v Samantha -r 175 --file-format=WAVE --data-format=LEF32@16000 -o "$work/en.wav" \
+        "The second listening pass runs while the live captions keep translating. Please restart the virtual machine after the firmware update."
+    say -v Kyoko -r 175 --file-format=WAVE --data-format=LEF32@16000 -o "$work/ja.wav" \
+        "本日はお忙しいところ、会議にご参加いただきありがとうございます。新しいサーバーは来月から使えます。"
+    UT_ENGINE_SELFTEST="$whisper_model;$llm_model;en=$work/en.wav;ja=$work/ja.wav" "$bin" > "$work/out.txt" 2> "$work/err.txt"
+    status=$?
+    if verdict="$(/usr/bin/python3 -I Tests/tier2/engine_selftest.py "$work/out.txt" "$work/err.txt" "$status")"; then
+        pass "both engines in one process: $verdict"; rm -rf "$work"
+    else
+        fail "both engines in one process: $verdict (output kept in $work)"
+    fi
 fi
 
 # --- network: the app downloads models with URLSession, which trusts only the keychain's roots. A TLS-inspecting

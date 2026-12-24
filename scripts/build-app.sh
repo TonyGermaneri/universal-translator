@@ -66,9 +66,11 @@ BIN_DIR="$DERIVED/Build/Products/Release"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN_DIR/UniversalTranslator" "$APP/Contents/MacOS/UniversalTranslator"
-# llama.cpp (on-device translation models) is a dynamic framework; embed it and point the binary at it.
-# ditto keeps the framework's Versions/Current symlinks.
-ditto "$BIN_DIR/llama.framework" "$APP/Contents/Frameworks/llama.framework"
+# llama.cpp (on-device translation models) and whisper.cpp (the second listening pass) are dynamic frameworks;
+# embed them and point the binary at them. ditto keeps the frameworks' Versions/Current symlinks.
+for framework in llama whisper; do
+    ditto "$BIN_DIR/$framework.framework" "$APP/Contents/Frameworks/$framework.framework"
+done
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/UniversalTranslator"
 # The packages' resource bundles (MLX's compiled shaders, FluidAudio's and swift-transformers' data files). Their
 # Bundle.module looks in Contents/Resources and stops the app if a bundle isn't there, so every one is copied,
@@ -105,13 +107,15 @@ TIMESTAMP=--timestamp=none
 [[ "${SECURE_TIMESTAMP:-}" == 1 ]] && TIMESTAMP=--timestamp
 if [[ -n "$IDENTITY" && "$IDENTITY" != "-" ]]; then
     echo "Signing with: $IDENTITY"
-    # Inside out: the framework first, then the app, whose signature seals it.
-    codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP/Contents/Frameworks/llama.framework"
+    # Inside out: the frameworks first, then the app, whose signature seals them.
+    for framework in llama whisper; do
+        codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP/Contents/Frameworks/$framework.framework"
+    done
     codesign --force --options runtime "$TIMESTAMP" \
         --entitlements Resources/UniversalTranslator.entitlements --sign "$IDENTITY" "$APP"
 else
     echo "No signing identity found; signing ad-hoc (macOS will re-ask for permissions after each rebuild)."
-    codesign --force --sign - "$APP/Contents/Frameworks/llama.framework"
+    for framework in llama whisper; do codesign --force --sign - "$APP/Contents/Frameworks/$framework.framework"; done
     codesign --force --sign - --entitlements Resources/UniversalTranslator.entitlements "$APP"
 fi
 codesign --verify --deep --strict "$APP"
