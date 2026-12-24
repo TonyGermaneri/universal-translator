@@ -861,6 +861,104 @@ def sloppy_script(name, other="ja-JP"):
     return out
 
 
+# --whisper MODEL --from-logs DIR: how much a larger speech model would recover as a second recognition pass, without
+# the app. Each turn the app recognized in a kept --sloppy run (its NEMOTRON lang lines: where the turn lay in the
+# audio) is cut from the same meeting audio and recognized again by whisper.cpp (whisper-cli), the way a second pass
+# would hear it once the turn is over; the turns' text is replaced and scored as the app's was. "whole meeting" runs
+# Whisper over the entire recording, once per language, as an after-the-meeting upper bound.
+WHISPER_TERMS = ("KVM, QEMU, libvirt, OVMF, UEFI, Secure Boot, swtpm, TPM 2.0, qcow2, VirtIO SCSI, virtio-win, Hyper-V, "
+                 "VFIO, IOMMU, vfio-pci, sysprep, virt-install, Ansible, KMS, macvtap, VLAN, hugepages, CPU pinning")
+
+
+def whisper_text(model, wav, language="auto", prompt=None):
+    """(text, seconds) of whisper-cli on one 16 kHz WAV."""
+    cmd = ["whisper-cli", "-m", model, "-l", language, "-nt", "-np", "-f", wav]
+    if prompt:
+        cmd += ["--prompt", prompt]
+    started = time.time()
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    return " ".join(l.strip() for l in out.splitlines() if l.strip()), time.time() - started
+
+
+def cut_wav(source, start, end, path):
+    import wave
+    with wave.open(source) as w:
+        rate = w.getframerate()
+        w.setpos(max(0, int(start * rate)))
+        frames = w.readframes(max(0, int((end - max(0, start)) * rate)))
+        params = w.getparams()
+    with wave.open(path, "wb") as out:
+        out.setparams(params)
+        out.writeframes(frames)
+
+
+def run_whisper(args):
+    model, logs = os.path.expanduser(args.whisper), args.from_logs
+    other = mixed_other(args)
+    names = args.passage or list(SLOPPY_PASSAGES)
+    variants = {"app (Nemotron, live)": None, "Whisper per turn, language auto": "auto",
+                "Whisper per turn, language from the turn's script": "script",
+                "Whisper per turn, script + terms prompt": "terms",
+                "hybrid: Whisper's Japanese (terms prompt) + the app's English": "hybrid"}
+    sums = {v: collections.defaultdict(list) for v in list(variants) + ["Whisper whole meeting (after the fact)"]}
+    seconds, audio_seconds = [], []
+    with tempfile.TemporaryDirectory() as workdir:
+        for name in names:
+            audio, timed = build_sloppy_audio(name, workdir, other)
+            saved = json.load(open(os.path.join(logs, f"{name}.timed.json"), encoding="utf-8"))
+            assert [p[1] for p in timed["foreground"]] == [p[1] for p in saved["foreground"]] and \
+                [round(p[2], 2) for p in timed["background"]] == [round(p[2], 2) for p in saved["background"]], \
+                f"{name}: the rebuilt meeting isn't the one the app heard (different levels or voices?)"
+            wav16 = os.path.join(workdir, f"{name}-16k.wav")
+            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", audio, wav16], check=True)
+            r = parse(open(os.path.join(logs, f"{name}.log"), encoding="utf-8").read())
+            print(f"\n{name}: {len(r['langs'])} turns")
+            for label, mode in variants.items():
+                langs = []
+                for i, t in enumerate(r["langs"]):
+                    if mode is None:
+                        langs.append(t)
+                        continue
+                    seg = os.path.join(workdir, f"{name}-turn{i}.wav")
+                    cut_wav(wav16, t["start"] - 0.3, t["end"] + 0.3, seg)
+                    code = other.split("-")[0]
+                    lang = "auto" if mode == "auto" else code if mode == "hybrid" else (script_language(t["text"], code) or "auto")
+                    if mode == "hybrid" and not CJK.search(t["text"]):
+                        langs.append(t)   # an English turn: the app's text stands
+                        continue
+                    text, took = whisper_text(model, seg, lang, WHISPER_TERMS if mode in ("terms", "hybrid") else None)
+                    if mode == "hybrid":   # the other language from Whisper, English from the app
+                        text = split_by_script(text)[0] + " " + split_by_script(t["text"])[1]
+                    if mode == "script":
+                        seconds.append(took)
+                        audio_seconds.append(t["end"] - t["start"] + 0.6)
+                    langs.append(dict(t, text=text))
+                    if args.verbose:
+                        print(f"  [{label[:20]}] {t['start']:.1f}-{t['end']:.1f} {t['text'][:60]!r} → {text[:80]!r}")
+                s = sloppy_scores(name, timed, dict(r, langs=langs), other)
+                for k, v in s["recall"].items():
+                    if v == v:
+                        sums[label][k].append(v)
+                print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s["recall"].items() if v == v))
+            # The whole recording, once in each language, each language's text taken from its own run.
+            ja, _ = whisper_text(model, wav16, other.split("-")[0])
+            en, _ = whisper_text(model, wav16, "en")
+            whole = [{"start": 0, "end": timed["foreground"][-1][3] + 2, "tag": "", "text": split_by_script(ja)[0] + " " + split_by_script(en)[1]}]
+            s = sloppy_scores(name, timed, dict(r, langs=whole), other)
+            label = "Whisper whole meeting (after the fact)"
+            for k, v in s["recall"].items():
+                if v == v:
+                    sums[label][k].append(v)
+            print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s["recall"].items() if v == v))
+    print("\noverall:")
+    for label, d in sums.items():
+        print(f"  {label}: " + ", ".join(f"{k} {sum(v) / len(v):.0%}" for k, v in d.items()))
+    if seconds:
+        ratio = sorted(s / a for s, a in zip(seconds, audio_seconds))
+        print(f"  Whisper per turn: median {sorted(seconds)[len(seconds) // 2]:.1f} s per turn (model load included), "
+              f"{ratio[len(ratio) // 2]:.2f} s per second of audio, longest {max(seconds):.1f} s")
+
+
 MODELS = os.path.expanduser("~/Library/Application Support/Universal Translator/Models")
 LANGUAGE_NAMES = {"en": "English", "ja": "Japanese", "zh": "Chinese", "ko": "Korean"}
 
@@ -919,6 +1017,10 @@ def main():
                    "or the caption language for English speech) alternating in one file (see above)")
     p.add_argument("--offer", metavar="CODES", help="two-way pairs the app doesn't offer yet, to measure them "
                    "(UT_TWO_WAY_LANGUAGES, e.g. zh,ko)")
+    p.add_argument("--whisper", metavar="MODEL", help="no app: a whisper.cpp model recognizing each turn of the kept "
+                   "--sloppy run in --from-logs again, as a second recognition pass would (see above)")
+    p.add_argument("--from-logs", metavar="DIR", help="with --whisper: a --sloppy run's --keep-logs folder")
+    p.add_argument("--verbose", action="store_true", help="with --whisper: print each turn's text both ways")
     p.add_argument("--sloppy", action="store_true", help="a messy meeting made on purpose (see above): --mixed's "
                    "English and Japanese with a quiet speaker, a Japanese side conversation and English asides")
     for layer, what in (("quiet", "the quiet English part"), ("background", "the Japanese side conversation"),
@@ -933,6 +1035,8 @@ def main():
     args.voice = args.voice or SOURCES[args.source][0]
     if args.script_only:
         return script_only(args)
+    if args.whisper:   # no app: nothing to build or quit
+        return run_whisper(args)
     if not os.path.exists(APP):
         sys.exit("Build the app first: scripts/build-app.sh")
     subprocess.run(["pkill", "-x", "UniversalTranslator"], capture_output=True)
