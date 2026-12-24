@@ -164,6 +164,8 @@ def defaults_for(args):
                         "lmStudioModel": args.lmstudio_model, "lmStudioTemplate": args.lmstudio_template},
         "timing": {"stability": args.stability, "neuralVAD": args.vad == "silero", "smartTurn": args.turn == "on"},
     }
+    if getattr(args, "sensitivity", None) is not None:
+        settings["micSensitivity"] = args.sensitivity
     return {"settings.v1": json.dumps(settings).encode()}
 
 
@@ -1074,6 +1076,7 @@ def main():
     p.add_argument("--live-model", choices=["hyMT2", "hyMT3"], default="hyMT2", help="the live 1.8B on llama.cpp")
     p.add_argument("--engine", choices=["llamaCpp", "mlx"], default="llamaCpp", help="runtime for the Hy-MT2 models")
     p.add_argument("--vad", choices=["silero", "energy"], default="silero")
+    p.add_argument("--sensitivity", type=float, help="Voice detection sensitivity, 0-1 (the app's default: 0.6)")
     p.add_argument("--lmstudio-url", default="http://localhost:1234")
     p.add_argument("--lmstudio-model", default="")
     p.add_argument("--lmstudio-template", default="automatic")

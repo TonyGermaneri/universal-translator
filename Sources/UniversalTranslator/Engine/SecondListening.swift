@@ -143,10 +143,10 @@ enum SecondListening {
         return .accepted
     }
 
-    /// The text a re-heard sentence shows: sound tags removed; Chinese in the script the speech locale reads (Whisper
-    /// writes either).
+    /// The text a re-heard turn shows: sound tags removed, long loops written once (`withoutLoops`); Chinese in the
+    /// script the speech locale reads (Whisper writes either).
     static func presented(_ heard: String, locale: String) -> String {
-        var text = withoutSoundTags(heard).trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = withoutLoops(withoutSoundTags(heard).trimmingCharacters(in: .whitespacesAndNewlines))
         if Locale(identifier: locale).language.languageCode?.identifier == "zh" {
             text = ChineseScript.convert(text, toTraditional: NemotronRecognizer.writesTraditional(locale))
         }
@@ -166,6 +166,39 @@ enum SecondListening {
         guard onlyWhenHeardDifferently else { return true }
         guard let heard else { return false }
         return RevisionPolicy.sourceDiffers(heard, translated)
+    }
+
+    /// The shortest stretch `withoutLoops` takes for a loop: words, or characters in Japanese and Chinese.
+    static let minLoopWords = 4, minLoopCharacters = 8
+    /// How many times in a row a stretch must come for a loop (a speaker saying something twice isn't one).
+    static let loopCopies = 3
+
+    /// Whisper's long decoding loops written once: a stretch of at least `minLoopWords` words (`minLoopCharacters`
+    /// characters without spaces) coming `loopCopies` or more times in a row, compared without case or punctuation, kept
+    /// once (its last copy).
+    /// Seen at voice detection sensitivity 0.9 (2026-12-24): a quiet speaker's two sentences, right, written four times
+    /// (108 words for a sentence of 30; `tooLong` allows 110). Short loops ("go back, go back, ...") are `repeating`.
+    static func withoutLoops(_ text: String) -> String {
+        let spaceless = text.unicodeScalars.contains(where: TextJoiner.isSpacelessScript)
+        let pieces = spaceless ? text.map(String.init) : text.split(whereSeparator: \.isWhitespace).map(String.init)
+        let keys = pieces.map { String(String.UnicodeScalarView($0.lowercased().unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) })) }
+        let minWidth = spaceless ? minLoopCharacters : minLoopWords
+        var kept: [String] = [], i = 0
+        func same(_ a: Int, _ b: Int, _ width: Int) -> Bool { (0..<width).allSatisfy { keys[a + $0] == keys[b + $0] } }
+        while i < pieces.count {
+            var loop: Int?
+            var width = minWidth
+            while i + loopCopies * width <= pieces.count {
+                if keys[i + width] == keys[i], (1..<loopCopies).allSatisfy({ same(i, i + $0 * width, width) }) { loop = width; break }
+                width += 1
+            }
+            guard let width = loop else { kept.append(pieces[i]); i += 1; continue }
+            i += width
+            while i + width <= pieces.count, same(i - width, i, width) { i += width }
+            kept += pieces[i - width..<i]   // the last copy: its punctuation ends the stretch
+        }
+        return kept.joined(separator: spaceless ? "" : " ")
     }
 
     // MARK: Text helpers

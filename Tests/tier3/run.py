@@ -724,7 +724,7 @@ def test_stall_capture(work, args):
                               live="localLLM", revision="off", engine="llamaCpp", stability=0.5, vad="silero", turn="on",
                               recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic",
                               live_model="hyMT2", prompt=None, turn_reset=False, two_way=False, offer=None,
-                              second_listening=False)
+                              second_listening=False, sensitivity=None)
     real = evaluate.APP
     evaluate.APP = fake
     try:

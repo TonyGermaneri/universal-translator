@@ -134,6 +134,20 @@ private func token(_ text: String, _ start: Double, _ end: Double) -> Token {
         #expect(SecondListening.verdict(heard: "go back, go back, go back, go back", live: "go back") == .repeating)
         let long = Array(repeating: "word", count: 1).joined() + (1...40).map { " w\($0)" }.joined()
         #expect(SecondListening.verdict(heard: long, live: "one two three") == .tooLong)
+        // Whisper's long loop (seen at sensitivity 0.9): written once, the rest of the text kept.
+        let block = "First, the firmware. Windows 11 needs UEFI with secure boot."
+        #expect(SecondListening.presented(Array(repeating: block, count: 4).joined(separator: " ") + " So each guest boots.",
+                                          locale: "en-US") == block + " So each guest boots.")
+        #expect(SecondListening.presented("Okay. " + Array(repeating: "we give it a virtual TPM", count: 3).joined(separator: ", "),
+                                          locale: "en-US") == "Okay. we give it a virtual TPM")
+        #expect(SecondListening.withoutLoops(String(repeating: "ゲストをシャットダウンします。", count: 3) + "以上です")
+                == "ゲストをシャットダウンします。以上です")
+        // Said twice, or a short phrase three times: not a long loop.
+        let twice = "Can you hear me now? Can you hear me now?"
+        #expect(SecondListening.withoutLoops(twice) == twice)
+        #expect(SecondListening.withoutLoops("go back, go back, go back") == "go back, go back, go back")
+        #expect(SecondListening.withoutLoops("はい、はい、はい") == "はい、はい、はい")
+        #expect(SecondListening.withoutLoops("そうですね、そうですね、そうですね。") == "そうですね、そうですね、そうですね。")
         // A quiet speaker the live model mostly missed: many more words, still used.
         #expect(SecondListening.verdict(heard: "we need to migrate the remaining virtual machines to the new cluster tonight",
                                         live: "the new cluster") == .accepted)
