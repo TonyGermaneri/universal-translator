@@ -10,6 +10,8 @@ checks behind the macOS 15 port and the Dock icon.
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
   diagnostics      listening diagnostics: a file of the app's decisions (turn ends, restarts, input level), no words
+  sloppy_two_way   the messy meeting through two-way captions: each part in its own language, each speaker heard
+                   (limits in SLOPPY_TWO_WAY)
   sloppy_scoring   evaluate.py --sloppy's messy meeting and its per-layer scoring (no app)
   mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
   two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
@@ -532,6 +534,47 @@ def test_two_way(work, args):
                                      f"(limit {lag_limit / 1000:.1f} s)"
             results.append(f"{lang} → {into} {n} sentences chrF {score:.1f} lag {lag / 1000:.1f} s")
     return "; ".join(results)
+
+
+# The sloppy meeting through two-way captions (evaluate.py --sloppy --two-way: technical English and Japanese over a
+# Japanese side conversation, a quiet English speaker, English asides; llama.cpp, no second pass). Measured 2026-12-23:
+# the side conversation filled the pause where the interpreter switched language, so the turn didn't end there and
+# the new language lost its first words: 16 of 20 parts in the right language, English 92 %, the quiet speaker 68 %,
+# Japanese 74 % recognized. Splitting a turn where its words change language and decoding the rest again
+# (NemotronRecognizer.languageCut, replayStart): 19/20, 92 %, 70 %, 77 % (made up: Japanese 19 %, English 13 %).
+SLOPPY_TWO_WAY = {"script": 0.9, "foreground en": 0.85, "quiet en": 0.55, "foreground ja": 0.7}
+
+
+def test_sloppy_two_way(work, args):
+    """The sloppy meeting through two-way captions: each part comes out in its own language even with the side
+    conversation filling the pauses between languages, and enough of each speaker is recognized."""
+    require_models(("Nemotron (all languages)", "nemotron-asr-multilingual-560ms"), *list(NEEDED.items())[1:],
+                   LIVE["llamaCpp"])
+    logs = os.path.join(work, "sloppy-two-way")
+    run_evaluate("llamaCpp", logs, list(evaluate.SLOPPY_PASSAGES), "--sloppy", "--two-way", "--source", "ja-JP",
+                 "--target", "en")
+    totals, recalls, splits = collections.Counter(), collections.defaultdict(list), 0
+    for p in evaluate.SLOPPY_PASSAGES:
+        slept = os.path.join(logs, f"{p}.slept.txt")
+        assert not os.path.exists(slept), f"{p}: the Mac slept {open(slept).read().strip()} s during the passage: rerun it"
+        log = open(os.path.join(logs, f"{p}.log"), encoding="utf-8").read()
+        assert "TWOWAY Japanese ⇄ English" in log, f"{p}: two-way captions didn't start"
+        splits += log.count("NEMOTRON language change")
+        timed = json.load(open(os.path.join(logs, f"{p}.timed.json"), encoding="utf-8"))
+        s = evaluate.sloppy_scores(p, timed, evaluate.parse(log))
+        totals.update(s["totals"])
+        for k, v in s["recall"].items():
+            if v == v:
+                recalls[k].append(v)
+    script = totals["script_ok"] / totals["parts"]
+    assert script >= SLOPPY_TWO_WAY["script"], f"language by script {totals['script_ok']}/{totals['parts']} parts " \
+                                               f"(limit {SLOPPY_TWO_WAY['script']:.0%})"
+    got = {k: sum(v) / len(v) for k, v in recalls.items()}
+    for k, floor in SLOPPY_TWO_WAY.items():
+        if k != "script":
+            assert got[k] >= floor, f"{k} {got[k]:.0%} recognized (floor {floor:.0%})"
+    return f"script {totals['script_ok']}/{totals['parts']}, {splits} language-change splits, " + \
+        ", ".join(f"{k} {got[k]:.0%}" for k in SLOPPY_TWO_WAY if k != "script")
 
 
 def test_sloppy_scoring(work, args):
@@ -1182,7 +1225,7 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("mixed_scoring", test_mixed_scoring), ("sloppy_scoring", test_sloppy_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript), ("diagnostics", test_diagnostics),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
-         ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("second_pass", test_second_pass),
+         ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("sloppy_two_way", test_sloppy_two_way), ("second_pass", test_second_pass),
          ("memory_release", test_memory_release), ("memory_pressure", test_memory_pressure),
          ("memory_squeeze", test_memory_squeeze), ("memory_reconfigure", test_memory_reconfigure),
          ("memory_pressure_reenable", test_memory_pressure_reenable),
