@@ -1,4 +1,5 @@
 import Foundation
+import os
 // Implementation-only: whisper.framework carries its own copy of ggml's headers, as llama.framework does, from a
 // different ggml version. A plain or `internal` import still makes every client load the C module, and a client that
 // also loads llama's (the app) fails on the two definitions of ggml's enums. No whisper type appears in this target's
@@ -9,12 +10,14 @@ public enum WhisperError: LocalizedError {
     case loadFailed(String)
     case transcribeFailed(Int32)
     case closed
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
         case .loadFailed(let path): return "Couldn't load the speech model at \(path)."
         case .transcribeFailed(let code): return "The speech model failed (code \(code))."
         case .closed: return "The speech model was released."
+        case .cancelled: return "Cancelled."
         }
     }
 }
@@ -26,10 +29,18 @@ public struct WhisperTranscript: Sendable, Equatable {
     public var language: String
 }
 
-/// A loaded whisper.cpp model (ggml .bin). All whisper.cpp calls run on one serial queue.
+/// A loaded whisper.cpp model (ggml .bin). All whisper.cpp calls run on one serial queue; `cancel()` stops the
+/// transcription running now (between steps of its GPU work) and every one already waiting, as `CancelGate` does for
+/// the translation models.
 public final class WhisperRunner: @unchecked Sendable {
     private var context: OpaquePointer?
     private let queue: DispatchQueue
+    private let epoch = OSAllocatedUnfairLock(initialState: 0)
+
+    /// Whether Whisper knows a language code ("ja", "en", ...). Needs no model.
+    public static func knows(language: String) -> Bool {
+        whisper_lang_id(language) >= 0
+    }
 
     public init(modelPath: String, useGPU: Bool = true, label: String = "whisper") throws {
         var params = whisper_context_default_params()
@@ -57,18 +68,26 @@ public final class WhisperRunner: @unchecked Sendable {
         context = nil
     }
 
+    /// Cancels every transcription asked for before this call, running or queued (it throws `WhisperError.cancelled`).
+    public func cancel() {
+        epoch.withLock { $0 += 1 }
+    }
+
     /// Transcribes 16 kHz mono samples. `language` is an ISO 639-1 code, or "auto" to let Whisper detect it.
     /// Decoding matches whisper-cli's defaults (beam search, 5 beams), which is what the measurements used.
     public func transcribe(samples: [Float], language: String, prompt: String? = nil) async throws -> WhisperTranscript {
-        try await withCheckedThrowingContinuation { continuation in
+        let ticket = epoch.withLock { $0 }
+        let check = AbortCheck { [epoch] in epoch.withLock { $0 } != ticket }
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                continuation.resume(with: Result { try self.run(samples: samples, language: language, prompt: prompt) })
+                continuation.resume(with: Result { try self.run(samples: samples, language: language, prompt: prompt, check: check) })
             }
         }
     }
 
-    private func run(samples: [Float], language: String, prompt: String?) throws -> WhisperTranscript {
+    private func run(samples: [Float], language: String, prompt: String?, check: AbortCheck) throws -> WhisperTranscript {
         guard let context else { throw WhisperError.closed }
+        guard !check.isCancelled() else { throw WhisperError.cancelled }
         var params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH)
         params.n_threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
         params.beam_search.beam_size = 5
@@ -78,7 +97,11 @@ public final class WhisperRunner: @unchecked Sendable {
         params.print_realtime = false
         params.print_special = false
         params.print_timestamps = false
-        let code: Int32 = language.withCString { languagePointer in
+        params.abort_callback = { data in
+            data.map { Unmanaged<AbortCheck>.fromOpaque($0).takeUnretainedValue().isCancelled() } ?? false
+        }
+        params.abort_callback_user_data = Unmanaged.passUnretained(check).toOpaque()
+        let code: Int32 = withExtendedLifetime(check) { language.withCString { languagePointer in
             withOptionalCString(prompt) { promptPointer in
                 params.language = languagePointer
                 params.detect_language = false
@@ -87,7 +110,8 @@ public final class WhisperRunner: @unchecked Sendable {
                     whisper_full(context, params, buffer.baseAddress, Int32(buffer.count))
                 }
             }
-        }
+        } }
+        guard !check.isCancelled() else { throw WhisperError.cancelled }
         guard code == 0 else { throw WhisperError.transcribeFailed(code) }
         var text = ""
         for segment in 0..<whisper_full_n_segments(context) {
@@ -96,6 +120,11 @@ public final class WhisperRunner: @unchecked Sendable {
         let detected = whisper_lang_str(whisper_full_lang_id(context)).map { String(cString: $0) } ?? language
         return WhisperTranscript(text: text.trimmingCharacters(in: .whitespacesAndNewlines), language: detected)
     }
+}
+
+private final class AbortCheck: @unchecked Sendable {
+    let isCancelled: () -> Bool
+    init(_ isCancelled: @escaping () -> Bool) { self.isCancelled = isCancelled }
 }
 
 private func withOptionalCString<T>(_ string: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {

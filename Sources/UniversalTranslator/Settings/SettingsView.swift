@@ -163,6 +163,11 @@ struct GeneralSettings: View {
                     }
                     Note("NVIDIA's streaming speech model on the Neural Engine. Words arrive every 0.56 s and are never revised, so captions start sooner and change less, and it was the most accurate in our tests.")
                 }
+                Toggle("Second listening pass", isOn: $store.settings.secondListening)
+                if store.settings.secondListening {
+                    ModelRow(model: .whisper, store: LocalModelStore.shared)
+                }
+                Note(SecondListening.note)
             }
 
             Section("Listen to") {

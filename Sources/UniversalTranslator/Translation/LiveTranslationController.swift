@@ -55,7 +55,14 @@ final class LiveTranslationController {
     /// The second pass waits this long for the final transcript before using the live text.
     static let finalSourceWait = 4.0
     private var revisionToken = 0
+    /// The second listening pass is on: final transcripts come from it, later than the recognizer's (it re-hears
+    /// sentences in pauses), so the second pass waits longer for them.
+    private var secondListening = false
+    /// The reviser is the live model again (`SecondListening.retranslatesWithLiveModel`): only sentences the second
+    /// listening pass heard differently are translated again.
+    private var revisesOnlyHeardDifferently = false
     private var speakerPaused = true
+    private var revisionsBlocked = false
     private var metrics = SentenceMetrics()
 
     /// Called with the source tokens of every finished sentence (and the sentence's id) so the engine can
@@ -96,8 +103,10 @@ final class LiveTranslationController {
     /// Builds translators and the policy from settings (and `direction`'s languages, for two-way captions). Throws if
     /// the live translator can't be used. `secondPassAllowed`: false while macOS reports memory pressure; an
     /// on-device second pass isn't loaded then.
-    func configure(secondPassAllowed: Bool = true, direction: Direction? = nil) async throws {
+    func configure(secondPassAllowed: Bool = true, direction: Direction? = nil, secondListening: Bool = false) async throws {
         generation += 1
+        self.secondListening = secondListening
+        revisesOnlyHeardDifferently = false
         self.direction = direction
         var s = settings.settings
         if let direction {
@@ -183,6 +192,17 @@ final class LiveTranslationController {
                     log.info("Second pass unavailable: \(error.localizedDescription, privacy: .public)")
                 }
             }
+            // Option A (chosen 2026-12-23): no second translation pass, but the second listening pass's corrections
+            // are translated again by the live model (already loaded; its cancel comes before the next live request).
+            if reviser == nil, SecondListening.retranslatesWithLiveModel(secondListening: secondListening, revision: revision,
+                                                                          backend: backend) {
+                let again = LocalLLMTranslator(model: small, sourceLanguage: source, targetCode: s.targetLanguage,
+                                               glossary: s.translation.glossary, style: s.translation.customInstructions)
+                try await again.prepare()
+                reviser = again
+                revisesOnlyHeardDifferently = true
+                DebugLog.write("REVISE with the live model, for sentences heard differently")
+            }
         }
 
         // Free what these choices don't use (a model from earlier settings stayed loaded until 90 s after Stop).
@@ -223,7 +243,13 @@ final class LiveTranslationController {
     /// Called every engine tick: second-pass revisions run while the speaker pauses, so they never hold
     /// up live captions (Apple's translation service handles one request at a time).
     func idle(silence: Double) {
+        idle(silence: silence, blocked: false)
+    }
+
+    /// `blocked`: two-way, the other direction's live translation is running (they can share a model).
+    func idle(silence: Double, blocked: Bool) {
         speakerPaused = silence >= 0.5
+        revisionsBlocked = blocked
         pumpRevisions()
     }
 
@@ -396,7 +422,7 @@ final class LiveTranslationController {
 
     /// Live captions come first: a running revision is cancelled and retried at the next pause.
     private func preemptRevision() {
-        guard let job = revising else { return }
+        guard let job = revising, SecondListening.liveCancelsRevision(onlyHeardDifferently: revisesOnlyHeardDifferently) else { return }
         reviser?.cancelInFlight()
         revisionToken += 1
         revising = nil
@@ -406,13 +432,22 @@ final class LiveTranslationController {
 
     private func pumpRevisions() {
         // Only when nothing live is pending: the speaker paused and the last utterance is finished.
-        guard revising == nil, let reviser, let next = revisionQueue.first, speakerPaused, inFlight == nil, latest == nil else { return }
+        guard revising == nil, let reviser, let next = revisionQueue.first,
+              SecondListening.revisionMayStart(speakerPaused: speakerPaused, sentenceInProgress: latest != nil,
+                                               liveBusy: inFlight != nil, blocked: revisionsBlocked,
+                                               onlyHeardDifferently: revisesOnlyHeardDifferently) else { return }
         guard captions.canRevise(next.id) else {
             revisionQueue.removeFirst()
             return pumpRevisions()
         }
         // Wait (briefly) for the recognizer's final transcript.
-        guard next.finalSource != nil || now - next.queuedAt >= Self.finalSourceWait else { return }
+        let wait = secondListening ? SecondListening.finalSourceWait : Self.finalSourceWait
+        guard next.finalSource != nil || now - next.queuedAt >= wait else { return }
+        guard SecondListening.revises(heard: next.finalSource, translated: next.sentence.source,
+                                      onlyWhenHeardDifferently: revisesOnlyHeardDifferently) else {
+            revisionQueue.removeFirst()
+            return pumpRevisions()
+        }
         let job = revisionQueue.removeFirst()
         revising = job
         revisionToken += 1

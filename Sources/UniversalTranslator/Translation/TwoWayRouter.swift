@@ -66,7 +66,10 @@ final class TwoWayRouter: LiveCaptioning {
     }
 
     func idle(silence: Double) {
-        controllers.values.forEach { $0.idle(silence: silence) }
+        // Neither direction's second pass starts while either's live translation runs: they can run on the same model
+        // (the live model re-translating the second listening pass's corrections), and cancelling one stops both.
+        let busy = controllers.values.contains { $0.isBusy }
+        controllers.values.forEach { $0.idle(silence: silence, blocked: busy) }
     }
 
     func finalTranscript(_ text: String, for id: UUID) {

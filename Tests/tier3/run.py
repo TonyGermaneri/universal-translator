@@ -12,6 +12,8 @@ checks behind the macOS 15 port and the Dock icon.
   diagnostics      listening diagnostics: a file of the app's decisions (turn ends, restarts, input level), no words
   sloppy_two_way   the messy meeting through two-way captions: each part in its own language, each speaker heard
                    (limits in SLOPPY_TWO_WAY)
+  second_listening  the sloppy two-way meeting with the second listening pass (Whisper re-hearing each finished
+                   sentence): every sentence re-heard, more of each speaker recognized (limits in SECOND_LISTENING)
   sloppy_scoring   evaluate.py --sloppy's messy meeting and its per-layer scoring (no app)
   mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
   two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
@@ -577,6 +579,89 @@ def test_sloppy_two_way(work, args):
         ", ".join(f"{k} {got[k]:.0%}" for k in SLOPPY_TWO_WAY if k != "script")
 
 
+# The second listening pass (SecondListening.swift) on the same meeting: Whisper large-v3-turbo (5-bit) re-hears each
+# finished turn. Measured through the app 2026-12-24 (three runs): sentences as first heard English 92 %, the quiet
+# speaker 70 %, Japanese 78 %; after the pass 95, 88 and 85-87 %; made up English 19 %, Japanese 13 % (live: 13, 19);
+# caption delay, first words 3.4-3.6 s median (3.2 with the pass off), finished 0.6 s (0.6). Cut by estimated word
+# times instead of by turn, the quiet speaker went down to 49 %; waiting for pauses, sentences waited 100 s and most
+# were never re-heard.
+SECOND_LISTENING = {"after: foreground en": 0.92, "after: quiet en": 0.8, "after: foreground ja": 0.8,
+                    "made up en": 0.25, "made up ja": 0.2}
+SECOND_LISTENING_DELAY = {"first": 4.5, "finished": 1.0}   # seconds, median over the passages
+WHISPER = ("Whisper large-v3-turbo", "ggml-large-v3-turbo-q5_0.bin")
+
+
+def crash_reports_since(started):
+    """The app's crash reports written since `started` (macOS writes them a few seconds after the crash)."""
+    folder = os.path.expanduser("~/Library/Logs/DiagnosticReports")
+    time.sleep(5)
+    return sorted(f for f in os.listdir(folder) if f.startswith("UniversalTranslator-")
+                  and os.path.getmtime(os.path.join(folder, f)) >= started) if os.path.isdir(folder) else []
+
+
+def test_second_listening(work, args):
+    """The sloppy two-way meeting with the second listening pass: every finished sentence is re-heard by Whisper and
+    the sentences end up recognized better than the live model heard them, without making up much."""
+    require_models(("Nemotron (all languages)", "nemotron-asr-multilingual-560ms"), *list(NEEDED.items())[1:],
+                   LIVE["llamaCpp"], WHISPER)
+    logs = os.path.join(work, "second-listening")
+    started = time.time()
+    run_evaluate("llamaCpp", logs, list(evaluate.SLOPPY_PASSAGES), "--sloppy", "--two-way", "--second-listening",
+                 "--source", "ja-JP", "--target", "en")
+    # 2026-12-24: every quit with Whisper loaded crashed (its ggml's Metal teardown at exit, the model still loaded).
+    crashed = crash_reports_since(started)
+    assert not crashed, f"the app crashed ({', '.join(crashed)} in ~/Library/Logs/DiagnosticReports)"
+    before, after, made_up, heard, verdicts = collections.defaultdict(list), collections.defaultdict(list), \
+        collections.defaultdict(list), 0, collections.Counter()
+    delays, retranslated = collections.defaultdict(list), 0
+    for p in evaluate.SLOPPY_PASSAGES:
+        slept = os.path.join(logs, f"{p}.slept.txt")
+        assert not os.path.exists(slept), f"{p}: the Mac slept {open(slept).read().strip()} s during the passage: rerun it"
+        log = open(os.path.join(logs, f"{p}.log"), encoding="utf-8").read()
+        assert "TWOWAY Japanese ⇄ English" in log, f"{p}: two-way captions didn't start"
+        assert "MEMORY loaded whisper-large-v3-turbo-q5_0" in log, f"{p}: the second listening pass didn't load Whisper"
+        assert "REVISE with the live model" in log, f"{p}: corrected sentences aren't translated again (option A)"
+        r = evaluate.parse(log)
+        settled = log.count("] SETTLED | ")
+        assert r["asr2"] and len(r["asr2"]) == settled, f"{p}: {len(r['asr2'])} sentences re-heard of {settled} finished"
+        verdicts.update(a["verdict"].split(":")[0] for a in r["asr2"])
+        retranslated += log.count("] REVISE ") - log.count("REVISE with the live model")
+        for k, (median, _) in evaluate.caption_delays(r["sentences"]).items():
+            delays[k].append(median)
+        heard += sum(a["verdict"] in ("accepted", "same") for a in r["asr2"])
+        timed = json.load(open(os.path.join(logs, f"{p}.timed.json"), encoding="utf-8"))
+        live, final = evaluate.second_listening_langs(r)
+        for into, langs in ((before, live), (after, final)):
+            s = evaluate.sloppy_scores(p, timed, dict(r, langs=langs))
+            for k, v in s["recall"].items():
+                if v == v:
+                    into[k].append(v)
+            if into is after:
+                for k, v in s["invented"].items():
+                    if v == v:
+                        made_up[k].append(v)
+    total = sum(verdicts.values())
+    assert heard >= 0.8 * total, f"only {heard} of {total} sentences re-heard ({dict(verdicts)})"
+    assert retranslated > 0, "no corrected sentence was translated again"
+    peak, estimate = memory_checked(logs, list(evaluate.SLOPPY_PASSAGES))   # Whisper's 0.5 GB counted in Settings
+    delay = {k: sum(v) / len(v) for k, v in delays.items()}
+    for k, limit in SECOND_LISTENING_DELAY.items():
+        assert delay[k] <= limit, f"captions slower with the pass: {k} {delay[k]:.1f} s median (limit {limit} s)"
+    got = {f"after: {k}": sum(v) / len(v) for k, v in after.items()}
+    got.update({f"made up {k}": sum(v) / len(v) for k, v in made_up.items()})
+    was = {f"after: {k}": sum(v) / len(v) for k, v in before.items()}
+    for k, limit in SECOND_LISTENING.items():
+        if k.startswith("made up"):
+            assert got[k] <= limit, f"{k} {got[k]:.0%} (limit {limit:.0%})"
+        else:
+            assert got[k] >= limit, f"{k[7:]} {got[k]:.0%} recognized after the pass (floor {limit:.0%}; before {was[k]:.0%})"
+    return f"{total} sentences ({', '.join(f'{v} {k}' for k, v in verdicts.most_common())}), {retranslated} translated " \
+        f"again; caption delay {delay['first']:.1f} / {delay['finished']:.1f} s; memory {peak / 2**30:.1f} GB " \
+        f"(estimate {estimate / 2**30:.1f}); " + \
+        ", ".join(f"{k[7:]} {was[k]:.0%} → {got[k]:.0%}" for k in SECOND_LISTENING if k.startswith("after")) + \
+        ", " + ", ".join(f"{k} {got[k]:.0%}" for k in SECOND_LISTENING if k.startswith("made up"))
+
+
 def test_sloppy_scoring(work, args):
     """evaluate.py --sloppy's meeting (no app): the technical passages alternate English and Japanese, one English part is
     quieter, the Japanese side conversation runs under all of it and comes forward once, asides land on the Japanese
@@ -624,7 +709,8 @@ def test_stall_capture(work, args):
     opts = argparse.Namespace(source="en-US", voice="Samantha", tail=9.0, keep_logs=os.path.join(work, "stuck"), target="ja",
                               live="localLLM", revision="off", engine="llamaCpp", stability=0.5, vad="silero", turn="on",
                               recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic",
-                              live_model="hyMT2", prompt=None, turn_reset=False, two_way=False, offer=None)
+                              live_model="hyMT2", prompt=None, turn_reset=False, two_way=False, offer=None,
+                              second_listening=False)
     real = evaluate.APP
     evaluate.APP = fake
     try:
@@ -1225,7 +1311,7 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("mixed_scoring", test_mixed_scoring), ("sloppy_scoring", test_sloppy_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript), ("diagnostics", test_diagnostics),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
-         ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("sloppy_two_way", test_sloppy_two_way), ("second_pass", test_second_pass),
+         ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("sloppy_two_way", test_sloppy_two_way), ("second_listening", test_second_listening), ("second_pass", test_second_pass),
          ("memory_release", test_memory_release), ("memory_pressure", test_memory_pressure),
          ("memory_squeeze", test_memory_squeeze), ("memory_reconfigure", test_memory_reconfigure),
          ("memory_pressure_reenable", test_memory_pressure_reenable),

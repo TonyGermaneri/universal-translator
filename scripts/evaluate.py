@@ -159,6 +159,7 @@ def defaults_for(args):
         "hasCompletedFirstRun": True,
         "recognizer": args.recognizer,
         "twoWay": args.two_way,
+        "secondListening": getattr(args, "second_listening", False),
         "translation": {"backend": args.live, "revision": args.revision, "localEngine": args.engine, "liveModel": args.live_model, "lmStudioURL": args.lmstudio_url,
                         "lmStudioModel": args.lmstudio_model, "lmStudioTemplate": args.lmstudio_template},
         "timing": {"stability": args.stability, "neuralVAD": args.vad == "silero", "smartTurn": args.turn == "on"},
@@ -250,6 +251,13 @@ def run_passage(name, text, args, workdir, audio=None):
             if os.path.exists(kept):
                 subprocess.run(["cp", kept, args.keep_logs])
     r = parse(open(log, encoding="utf-8").read() if os.path.exists(log) else "")
+    r["peakMemory"] = peak_rss
+    estimate = re.search(r"\] MEMORY estimate (\d+) of (\d+)", open(log, encoding="utf-8").read() if os.path.exists(log) else "")
+    r["memoryEstimate"] = int(estimate.group(1)) if estimate else None
+    if args.keep_logs:
+        os.makedirs(args.keep_logs, exist_ok=True)
+        with open(os.path.join(args.keep_logs, f"{name}.memory.json"), "w") as f:
+            json.dump({"peak": peak_rss, "estimate": r["memoryEstimate"]}, f)
     if text is None:
         r["recognition"], r["cer"] = (0.0, 0, "WER"), None
         return r
@@ -264,13 +272,6 @@ def run_passage(name, text, args, workdir, audio=None):
     r["slept"] = slept if slept > 5 else 0
     r["exited"] = exited
     r["startup"] = None if listening_at is None else listening_at - launched
-    r["peakMemory"] = peak_rss
-    estimate = re.search(r"\] MEMORY estimate (\d+) of (\d+)", open(log, encoding="utf-8").read() if os.path.exists(log) else "")
-    r["memoryEstimate"] = int(estimate.group(1)) if estimate else None
-    if args.keep_logs:
-        os.makedirs(args.keep_logs, exist_ok=True)
-        with open(os.path.join(args.keep_logs, f"{name}.memory.json"), "w") as f:
-            json.dump({"peak": peak_rss, "estimate": r["memoryEstimate"]}, f)
     return r
 
 
@@ -292,8 +293,40 @@ def parse(log):
                 s["final"] = revised["translation"]
                 s["revisedAfterMs"] = int((float(t) - s["at"]) * 1000)
                 break
+    # The second listening pass: per finished sentence, what the live recognizer heard, what Whisper heard, its verdict.
+    asr2 = [json.loads(m) for m in re.findall(r"\] ASR2 (\{.*\})$", log, re.M)]
     return {"live": live, "sentences": sentences, "revised": accepted, "reviewed": evaluated, "turns": turns,
-            "langs": langs, "restarts": len(re.findall(r"\] NEMOTRON reset$", log, re.M))}
+            "langs": langs, "restarts": len(re.findall(r"\] NEMOTRON reset$", log, re.M)), "asr2": asr2}
+
+
+def second_listening_langs(r):
+    """The finished sentences as turns for `sloppy_scores`, as the live recognizer heard them and as the second
+    listening pass left them (Whisper's text where it was accepted). Both cover the same sentences."""
+    turn = lambda a, text: {"start": a["start"], "end": a["end"], "tag": "", "text": text}
+    live = [turn(a, a["live"]) for a in r["asr2"]]
+    final = [turn(a, a["heard"] if a["verdict"] == "accepted" else a["live"]) for a in r["asr2"]]
+    return live, final
+
+
+def caption_delays(sentences):
+    """Median and slowest seconds from speech to captions: to the first caption word (from the first spoken word), and
+    to the finished caption (from the end of the sentence's speech)."""
+    def stat(key):
+        v = sorted(x[key] / 1000 for x in sentences if x.get(key, -1) >= 0)
+        return (v[len(v) // 2], v[-1]) if v else (float("nan"), float("nan"))
+    return {"first": stat("firstOutputAfterSpeechStartMs"), "finished": stat("finishAfterSpeechMs")}
+
+
+def second_listening_summary(asr2):
+    """How the pass went: verdicts, and how long each hearing took and waited for a pause."""
+    if not asr2:
+        return "second listening pass: no sentences"
+    verdicts = collections.Counter(a["verdict"].split(":")[0] for a in asr2)
+    ms = sorted(a["ms"] for a in asr2 if a["ms"] > 0)
+    waited = sorted(a["waitedMs"] for a in asr2)
+    return (f"second listening pass: {len(asr2)} sentences, " + ", ".join(f"{v} {k}" for k, v in verdicts.most_common())
+            + (f"; hearing median {ms[len(ms) // 2] / 1000:.1f} s, longest {ms[-1] / 1000:.1f} s" if ms else "")
+            + f"; waited median {waited[len(waited) // 2] / 1000:.1f} s, longest {waited[-1] / 1000:.1f} s")
 
 
 ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
@@ -815,6 +848,22 @@ def run_sloppy(args):
             print("\n".join(scores["lines"]))
             print("  recognized: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["recall"].items() if v == v)
                   + " | made up: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["invented"].items() if v == v))
+            delays = caption_delays(r["sentences"])
+            print(f"  caption delay: first words median {delays['first'][0]:.1f} s (slowest {delays['first'][1]:.1f}), "
+                  f"finished median {delays['finished'][0]:.1f} s (slowest {delays['finished'][1]:.1f}) after the speech")
+            if r["memoryEstimate"]:
+                print(f"  memory: peak {r['peakMemory'] / 2**30:.2f} GB resident, estimate {r['memoryEstimate'] / 2**30:.2f} GB")
+            sums["caption delay: first words median s"].append(delays["first"][0])
+            sums["caption delay: finished median s"].append(delays["finished"][0])
+            if r["asr2"]:
+                print("  " + second_listening_summary(r["asr2"]))
+                for label, langs in zip(("sentences as first heard", "after the second listening pass"),
+                                        second_listening_langs(r)):
+                    s2 = sloppy_scores(name, timed, dict(r, langs=langs), other)
+                    print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s2["recall"].items() if v == v)
+                          + " | made up: " + ", ".join(f"{k} {v:.0%}" for k, v in s2["invented"].items() if v == v))
+                    for k, v in s2["recall"].items():
+                        sums[f"{label}: {k}"].append(v)
             totals.update(scores["totals"])
             counts.update(scores["counts"])
             for k, v in scores["recall"].items():
@@ -826,7 +875,9 @@ def run_sloppy(args):
     print(f"\noverall: language by script {totals['script_ok']}/{totals['parts']} foreground parts; "
           + ", ".join(f"{v} {k}" for k, v in counts.items()))
     present = {k: [x for x in v if x == x] for k, v in sums.items()}   # NaN: a layer left out
-    print("overall recognized: " + ", ".join(f"{k} {sum(v) / len(v):.0%}" for k, v in present.items() if v))
+    print("overall recognized: " + ", ".join(f"{k} {sum(v) / len(v):.0%}" for k, v in present.items()
+                                             if v and not k.startswith("caption delay")))
+    print("overall " + ", ".join(f"{k} {sum(v) / len(v):.1f}" for k, v in present.items() if v and k.startswith("caption delay")))
     subprocess.run(["defaults", "delete", SUITE], capture_output=True)
 
 
@@ -1047,6 +1098,8 @@ def main():
     for layer, what in (("quiet", "the quiet English part"), ("background", "the Japanese side conversation"),
                         ("forward", "the side conversation while it comes forward"), ("aside", "the English asides")):
         p.add_argument(f"--{layer}-db", type=float, help=f"--sloppy: level of {what} in dB (-99 leaves it out)")
+    p.add_argument("--second-listening", action="store_true", help="the second listening pass (Whisper re-hearing each "
+                   "finished sentence; its model must be downloaded): --sloppy also scores the sentences before and after it")
     p.add_argument("--two-way", action="store_true", help="two-way captions (the app's setting): with --mixed, also "
                    "scores each spoken language's captions in the other")
     p.add_argument("--script-model", metavar="PATH", help="with --script-only: this model instead of Hy-MT2 1.8B "

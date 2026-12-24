@@ -158,7 +158,7 @@ fi
 # translation model; skipped while a copy of the app runs (it would compete for memory and the GPU).
 models="$HOME/Library/Application Support/Universal Translator/Models"
 whisper_model="${UT_WHISPER_MODEL:-}"
-for candidate in "$models"/ggml-large-v3-turbo*.bin "$HOME/ut-eval-models/ggml-large-v3-turbo.bin"; do
+for candidate in "$models"/ggml-large-v3-turbo-q5_0.bin "$HOME/ut-eval-models/ggml-large-v3-turbo-q5_0.bin"; do
     [[ -z "$whisper_model" && -f "$candidate" ]] && whisper_model="$candidate"
 done
 llm_model=""

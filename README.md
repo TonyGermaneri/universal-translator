@@ -8,6 +8,7 @@ It works like a simultaneous interpreter:
 - **Word order is handled automatically.** When the target language waits for the verb (Japanese, Korean, German), the translation waits for it too.
 - **It hears when a thought is finished.** A small end-of-turn model listens to intonation at every pause. Finished sentences are translated in full about 0.2 s after the speaker stops, and a hesitation mid-sentence doesn't cut the thought in two.
 - **A second pass reviews each finished utterance.** A stronger model re-translates it from the recognizer's final transcript, with the earlier sentences as context, and the caption is quietly corrected if the meaning changed.
+- **A second listening pass (optional, Mac).** A larger speech model, Whisper, listens to each finished turn again and corrects what the live captions misheard, most of all quiet or technical speech; a corrected sentence is translated again.
 - **Two-way captions for a conversation.** With English and Japanese or Korean, one session can caption both languages: whatever is said in one is translated into the other, and each caption line keeps to one language.
 - **Spoken translations are optional.** Choose **Enable Speech** in the Mac menu bar to hear each finished translation once. **Speech Options** lets you switch between Apple voices and Supertonic 3, adjust the speaking rate, and preview voices in the target language.
 
@@ -29,6 +30,7 @@ There is also an [iPhone and iPad app](#iphone-and-ipad) with the same engine. I
   | Hy-MT2 7B | 4.6 GB (llama.cpp) or 4.2 GB (MLX) | Second pass (optional) |
   | [TranslateGemma 4B](https://huggingface.co/google/translategemma-4b-it) | 2.49 GB (llama.cpp) | Translation to and from Croatian |
   | Silero VAD and Smart Turn | 18 MB | Voice and end-of-turn detection (fetched automatically) |
+  | Whisper large-v3-turbo (5-bit) | 574 MB | Second listening pass (optional) |
 
 - Optional: [LM Studio](https://lmstudio.ai), to use any local model instead
 
@@ -90,7 +92,7 @@ CI builds both on macOS 26 only, so the macOS 15 path is checked on a macOS 15 M
 | --- | --- | --- | --- |
 | 1 | `Tests/tier1/run.sh` | Unit tests, including the app's engine choices on both systems: each decision takes `hasAppleModels`, so one Mac checks the macOS 15 and macOS 26 answers. `Tests/tier1/mutate.py SPEC.json` breaks each listed decision in turn and reports any that no test caught. | Every change (seconds) |
 | 2 | `Tests/tier2/check.sh [--network]` | Build and Mac health: floors, Package.resolved pins, the vendored mlx-swift, deployment target, weak FoundationModels, MLX shaders, signature, build stamp. `--network` checks that model downloads get through a TLS-inspecting proxy. | Every build (`build-app.sh` runs it) |
-| 3 | `Tests/tier3/run.py [--quick] [--speaker]` | The built app, live (about 20 minutes): first-run gate, Dock, overlay on each display, hover grip, reading aids, model import, transcript file, both engines, Japanese/Chinese/Korean → English limits, two-way captions (Japanese and Korean ⇄ English), second pass, memory release, system audio, microphone (`--speaker` plays speech aloud). | Before changes to engines, audio or windows |
+| 3 | `Tests/tier3/run.py [--quick] [--speaker]` | The built app, live (about 20 minutes): first-run gate, Dock, overlay on each display, hover grip, reading aids, model import, transcript file, both engines, Japanese/Chinese/Korean → English limits, two-way captions (Japanese and Korean ⇄ English), the second listening pass, second pass, memory release, system audio, microphone (`--speaker` plays speech aloud). | Before changes to engines, audio or windows |
 
 Tier 3 needs the models downloaded (Nemotron Latin and multilingual, Silero VAD, Smart Turn, both Hy-MT2 1.8B builds) and refuses to run while any copy of the app is running. A bug found while running the app gets a test in the tier that would have caught it.
 
@@ -175,6 +177,12 @@ mic / system audio / app ─▶ capture ─┬─▶ Silero VAD ─▶ turn dete
    - The caption is revised only if the content changed meaningfully, at most once, while it's still on screen, and only during pauses. A bigger change is required when the transcript didn't change, so the 7B's rewording isn't shown.
    - Candidates that add a sentence or change length a lot are rejected, and fragments cut mid-speech are skipped.
    - Changed words are highlighted briefly.
+8. **Second listening pass (optional, Mac only; Settings → General → Speech recognition).** OpenAI's Whisper large-v3-turbo (whisper.cpp, 5-bit) hears each finished turn again: the live recognizer's final result, whose start and end are exact. The app keeps the last 90 seconds of audio for it.
+   - It starts a turn whenever no live translation is running and takes about a second for an 8-second turn. A live translation asked for meanwhile runs slower (2.3 s instead of 0.5 s), so first caption words come about 0.3 s later on average.
+   - Each finished sentence takes its part of the turn's re-heard text, found by lining Whisper's words (characters for Japanese and Chinese) up with the live ones. Word times aren't needed: Nemotron gives none for English, and cutting by estimated times handed Whisper the wrong audio.
+   - Whisper's text replaces the live text on the original-language line, in the transcript and for the second pass, unless it's empty, a sound tag, a decoding loop, far too long, or one of the sign-offs Whisper writes over silence ("Thank you for watching", 「ご視聴ありがとうございました」).
+   - Without a second translation pass, a sentence Whisper heard differently is translated again by the live model (no extra memory); that re-translation isn't interrupted by live captions.
+   - whisper.cpp and llama.cpp each bring their own copy of ggml (different versions); the app calls only `whisper_*` and `llama_*` functions, and tier 2 checks both run in the built app.
 
 | Recognizer | Notes |
 | --- | --- |
@@ -218,6 +226,17 @@ M4, `scripts/evaluate.py --source <locale> --revision off`, the same four passag
 | Korean → English | WER 11.2% (CER 0.8%: spacing) | 5.0 s | 0.54 s | 64.4 | 65.6 |
 
 Japanese, Chinese and Korean captions come a clause at a time: the translator gets the speaker's words up to the last comma or full stop (or after 16 words without one). Japanese and Chinese, written without spaces, are split into words first. Word by word was faster (Japanese 2.5 s) but English made from half a clause in a verb-final language was often wrong and stayed on screen (chrF 56.1); waiting for the whole utterance, as before, took 6.3 s on average and 31 s for a 30-second run-on. Japanese turns end on the audio that follows the speaker's pause rather than on inserted silence, which cost the next turn its first word (三月の出荷 → の出荷); its final captions come about 0.26 s later for it. With the Hy-MT2 7B second pass (`--revision localLLMLarge`), the captions as finally shown score 64.6 for Japanese, 64.2 for Chinese and 66.2 for Korean, revised a median 2–3 s after they first appear; the app then uses about 6.4 GB of memory instead of 1.6 GB (Settings → Translation shows the expected memory for the chosen models against your Mac's, as a bar that turns amber and red when little is left for other apps). chrF varies by about 4 between identical runs, because recognition does. Nemotron's own zh-TW setting writes only `<unk>`, so Taiwanese (and Hong Kong) speech is recognized as Mandarin and shown in Traditional characters; its errors are mostly Taiwanese words (快取, 伺服器).
+
+### Measured: the second listening pass
+
+M4, macOS 15, `scripts/evaluate.py --sloppy --two-way --second-listening --revision off` (llama.cpp, Hy-MT2 1.8B): a messy two-way meeting made on purpose (technical English and Japanese over a Japanese side conversation, a quiet English speaker 14 dB down, English asides). Words (characters for Japanese) of each speaker found in the captions' original line, three runs:
+
+| | English | Quiet English speaker | Japanese | Made up: English, Japanese | First caption words, finished caption |
+| --- | --- | --- | --- | --- | --- |
+| Live recognition (Nemotron) | 92 % | 70 % | 78 % | 13 %, 19 % | 3.2 s, 0.6 s after the speech |
+| After the second listening pass | 95 % | 88 % | 85–87 % | 19 %, 13 % | 3.4–3.6 s, 0.6 s |
+
+The 16-bit Whisper file (1.6 GB) recognized as much as the 5-bit one (574 MB). It made up slightly more English (mostly asides and the side conversation's English words). The app's resident memory grows by about the model's size.
 
 ### Measured: two-way captions
 
@@ -319,6 +338,7 @@ Debug hooks (environment variables):
 | `UT_NEMOTRON_PROMPT=auto\|<locale>` | Runs the multilingual Nemotron with that language prompt (evaluate.py `--prompt`) |
 | `UT_NEMOTRON_TURN_RESET=1` | Restarts Nemotron's stream after every turn (evaluate.py `--turn-reset`) |
 | `UT_TWO_WAY_LANGUAGES=zh,…` | Offers two-way captions for these languages too, to measure them (evaluate.py `--offer`) |
+| `UT_ENGINE_SELFTEST=<whisper model>;<gguf>;<lang>=<16 kHz WAV>…` | Loads llama.cpp and whisper.cpp, runs each alone and both at once, prints `SELFTEST` lines and exits (tier 2) |
 
 `llm-bench` measures the on-device models outside the app. Build it with `xcodebuild build -scheme llm-bench -configuration Release -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode`, then run `.build/xcode/Build/Products/Release/llm-bench` with `DYLD_FRAMEWORK_PATH=.build/xcode/Build/Products/Release`:
 

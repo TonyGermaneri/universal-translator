@@ -6,7 +6,7 @@ import Foundation
 /// second pass off, 6.4 GB with the 7B; this estimate says 1.9 and 6.2, close (binary GB throughout).
 struct MemoryEstimate: Equatable {
     struct Part: Equatable, Identifiable {
-        enum Kind: String { case app, speech, live, secondPass }
+        enum Kind: String { case app, speech, secondListening, live, secondPass }
         let kind: Kind
         let title: String
         let bytes: Int64
@@ -44,6 +44,12 @@ struct MemoryEstimate: Equatable {
                 + (s.timing.smartTurn ? LocalModel.smartTurn.bytes : 0)
             parts.append(Part(kind: .speech, title: "Speech recognition: \(model.name)", bytes: model.bytes + endpointing))
         }
+        #if os(macOS)
+        if s.secondListening {
+            parts.append(Part(kind: .secondListening, title: "Second listening pass: \(LocalModel.whisper.name)",
+                              bytes: LocalModel.whisper.bytes))
+        }
+        #endif
         let live = s.translation.backend == .localLLM ? LocalModel.live(for: s) : nil
         if let live {
             parts.append(Part(kind: .live, title: "Live translation: \(live.name)", bytes: live.bytes))

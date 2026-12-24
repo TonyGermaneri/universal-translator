@@ -222,9 +222,19 @@ struct LocalModel: Identifiable, Equatable, Sendable {
         return settings.translation.localEngine == .mlx ? hyMT2LargeMLX : hyMT2Large
     }
 
+    /// OpenAI Whisper large-v3-turbo (MIT), whisper.cpp's ggml build, 5-bit: the second listening pass
+    /// (`SecondListening`). In the app on the sloppy two-way meeting (2026-12-24) it recognized as much as the 16-bit
+    /// file (English 95 %, the quiet speaker 88 %, Japanese 86 % against 95, 88, 87) in a third of the memory.
+    static let whisper = LocalModel(
+        id: "whisper-large-v3-turbo-q5_0", name: "Whisper large-v3-turbo",
+        summary: "Larger speech model that listens to each finished turn again, to correct what live captions misheard.",
+        repository: "ggerganov/whisper.cpp", revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+        files: ["ggml-large-v3-turbo-q5_0.bin"], localName: "ggml-large-v3-turbo-q5_0.bin", bytes: 574_041_195
+    )
+
     static let translationModels = [hyMT2Small, hyMT3Small, hyMT2Large, hyMT2SmallMLX, hyMT2LargeMLX, translateGemma]
     static let speechModels = [sileroVAD, smartTurn]
-    static let recognitionModels = [nemotronLatin, nemotronMultilingual]
+    static let recognitionModels = [nemotronLatin, nemotronMultilingual, whisper]
     static let catalog = translationModels + speechModels + recognitionModels + [supertonic3]
 }
 
