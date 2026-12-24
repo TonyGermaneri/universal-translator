@@ -216,7 +216,7 @@ final class SpeechPipeline: SpeechEngine {
                 "\(p.text)@\(p.start.map { String(format: "%.2f", $0) } ?? "-")-\(p.end.map { String(format: "%.2f", $0) } ?? "-")"
             }.joined(separator: "|"))
             transcript.applyFinal(tokens, rangeEnd: result.end)
-            secondListening?.turnFinished(words: tokens, start: result.start, end: result.end,
+            secondListening?.turnFinished(words: tokens, start: result.start, end: SecondListening.turnEnd(of: result),
                                           locale: SecondListening.locale(of: tokens.map(\.text), twoWay: twoWay,
                                                                          speechLocale: settings.settings.sourceLocale))
             if let endOfSpeech = result.endOfSpeech, let last = tokens.last {

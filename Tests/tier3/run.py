@@ -584,9 +584,17 @@ def test_sloppy_two_way(work, args):
 # speaker 70 %, Japanese 78 %; after the pass 95, 88 and 85-87 %; made up English 19 %, Japanese 13 % (live: 13, 19);
 # caption delay, first words 3.4-3.6 s median (3.2 with the pass off), finished 0.6 s (0.6). Cut by estimated word
 # times instead of by turn, the quiet speaker went down to 49 %; waiting for pauses, sentences waited 100 s and most
-# were never re-heard.
+# were never re-heard. Made up English was mostly the scorer's: a Japanese line's KVM, UEFI or GPU counted as invented
+# English (fixed: 12 % live, 15 % after). The rest: an English turn split off at a language change was heard up to the
+# Japanese's first word, and Whisper wrote the interpreter's Japanese as English ("We're going to shut down the
+# guest"); ended where the next turn starts (`NemotronRecognizer.splitOffTurn`), "kvm" went from 14 → 19 % to
+# 14 → 11-12 % (three runs, 2026-12-24; overall 11-16 %). Still made up: a turn whose Japanese the live model missed
+# altogether isn't split, and Whisper translates it ("Windows's license is installed", 2 runs in 3). Dropping trailing
+# sentences that share no word with the live text would also drop the quiet speaker's "We're worried about latency"
+# (quiet 86 → 69 %): not done.
 SECOND_LISTENING = {"after: foreground en": 0.92, "after: quiet en": 0.8, "after: foreground ja": 0.8,
-                    "made up en": 0.25, "made up ja": 0.2}
+                    "made up en": 0.18, "made up ja": 0.2}
+SECOND_LISTENING_MADE_UP_EN = {"kvm": 0.15}   # per passage: without splitOffTurn's audio end, 19 %
 SECOND_LISTENING_DELAY = {"first": 4.5, "finished": 1.0}   # seconds, median over the passages
 WHISPER = ("Whisper large-v3-turbo", "ggml-large-v3-turbo-q5_0.bin")
 
@@ -640,6 +648,9 @@ def test_second_listening(work, args):
                 for k, v in s["invented"].items():
                     if v == v:
                         made_up[k].append(v)
+                limit = SECOND_LISTENING_MADE_UP_EN.get(p)
+                assert limit is None or s["invented"]["en"] <= limit, \
+                    f"{p}: {s['invented']['en']:.0%} of English made up after the pass (limit {limit:.0%})"
     total = sum(verdicts.values())
     assert heard >= 0.8 * total, f"only {heard} of {total} sentences re-heard ({dict(verdicts)})"
     assert retranslated > 0, "no corrected sentence was translated again"
@@ -691,6 +702,9 @@ def test_sloppy_scoring(work, args):
     s = e.sloppy_scores("kvm-questions", timed, r)
     if s["recall"]["foreground ja"] < 0.99 or s["recall"]["foreground en"] < 0.99 or s["recall"]["background ja"] > 0.5:
         raise AssertionError(f"layer recall {s['recall']}")
+    # Nothing made up: the Latin product names in Japanese parts (CPU, macvtap) are said, not invented English.
+    if max(s["invented"].values()) > 0.01:
+        raise AssertionError(f"exact text scored as made up: {s['invented']}")
     if s["counts"] != {"turn ends": len(fg), "restarts": len(fg), "sentences": 0}:
         raise AssertionError(f"counts {s['counts']}")
     if e.parse("[  2.00] NEMOTRON reset\n[  3.00] NEMOTRON resetting\n")["restarts"] != 1:

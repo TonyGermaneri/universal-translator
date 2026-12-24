@@ -41,6 +41,12 @@ enum SecondListening {
         return known(whisper) ? whisper : nil
     }
 
+    /// Where a finished turn's audio ends for the pass: its own audio's end when the recognizer knows it ends sooner (a
+    /// turn split at a language change), else the result's end.
+    static func turnEnd(of result: RecognizerResult) -> Double {
+        result.audioEnd.map { min($0, result.end) } ?? result.end
+    }
+
     /// The stretch of audio re-heard for a turn from `start` to `end` (seconds on the audio timeline).
     static func window(start: Double, end: Double) -> (start: Double, end: Double) {
         (max(0, start - margin), end + margin)

@@ -233,10 +233,10 @@ M4, macOS 15, `scripts/evaluate.py --sloppy --two-way --second-listening --revis
 
 | | English | Quiet English speaker | Japanese | Made up: English, Japanese | First caption words, finished caption |
 | --- | --- | --- | --- | --- | --- |
-| Live recognition (Nemotron) | 92 % | 70 % | 78 % | 13 %, 19 % | 3.2 s, 0.6 s after the speech |
-| After the second listening pass | 95 % | 88 % | 85–87 % | 19 %, 13 % | 3.4–3.6 s, 0.6 s |
+| Live recognition (Nemotron) | 92 % | 62–70 % | 76–78 % | 12–14 %, 19 % | 3.2 s, 0.6 s after the speech |
+| After the second listening pass | 95 % | 86 % | 84–87 % | 11–16 %, 11–13 % | 3.6–3.9 s, 0.6–0.7 s |
 
-The 16-bit Whisper file (1.6 GB) recognized as much as the 5-bit one (574 MB). It made up slightly more English (mostly asides and the side conversation's English words). The app's resident memory grows by about the model's size.
+"Made up" is recognized text that matches nothing anyone said; product names a Japanese speaker says (KVM, UEFI) count as said when written in Latin letters. Most of what's left is technical words misspelled (Kimu for QEMU), by both models. An English turn split off where the speaker changes language is re-heard only up to where the next turn begins: given the interpreter's Japanese too, Whisper wrote it as English. When the live model misses the Japanese after an English turn altogether, the turn isn't split, and Whisper still translates that Japanese now and then (2 runs in 3 here). The 16-bit Whisper file (1.6 GB) recognized as much as the 5-bit one (574 MB). The app's resident memory grows by about the model's size.
 
 ### Measured: two-way captions
 

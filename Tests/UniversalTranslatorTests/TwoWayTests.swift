@@ -115,6 +115,14 @@ import Testing
         let words = pieces(english + [(" 次の", 3.1), ("会議", 3.4), ("は", 3.6)])
         #expect(abs(NemotronRecognizer.replayStart(words, cut: cut) - 2.2) < 1e-9)
         #expect(abs(NemotronRecognizer.replayStart(pieces([("So", 1.0), (" 次の", 1.1), ("会議", 1.2), ("は", 1.3)]), cut: (1, 1.1)) - 0.7) < 1e-9)
+        // The English turn split off keeps its words and times; its own audio ends where the replay starts, so the
+        // second listening pass doesn't hear the Japanese after it.
+        let split = NemotronRecognizer.splitOffTurn(words, cut: cut, start: 0.5, replayFrom: 2.2, traditional: false)
+        #expect(split.text == "So that's the plan." && split.isFinal && split.pieces.map(\.start) == [1.0, 1.3, 1.6, 1.9])
+        #expect(split.start == 0.5 && split.end == 3.1 && split.audioEnd == 2.2)
+        #expect(SecondListening.turnEnd(of: split) == 2.2)
+        #expect(SecondListening.turnEnd(of: RecognizerResult(pieces: [], isFinal: true, start: 0, end: 4)) == 4)
+        #expect(SecondListening.turnEnd(of: RecognizerResult(pieces: [], isFinal: true, start: 0, end: 4, audioEnd: 5)) == 4)
         // One language, or a short English start that belongs to the Japanese ("Right. 次の…"): no split.
         #expect(NemotronRecognizer.languageCut(pieces(english)) == nil)
         #expect(NemotronRecognizer.languageCut(pieces([("Right.", 1.0), (" 次の", 1.4), ("会議", 1.7), ("は", 1.9)])) == nil)

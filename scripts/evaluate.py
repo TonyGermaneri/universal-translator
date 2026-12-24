@@ -806,8 +806,11 @@ def sloppy_scores(name, timed, r, other="ja-JP"):
         own, latin = split_by_script(text)
         return recall(normalize_words(latin), hyp_en) if lang == "en" else recall(normalize_chars(other, own), hyp_other)
     def refs(lang):
+        # English words include a Japanese line's Latin product names (KVM, UEFI), as `layer` counts them: a recognizer
+        # writing them in Latin letters hasn't made them up.
         own = lambda t: split_by_script(t)[1 if lang == "en" else 0]
-        layers = [" ".join(own(t) for l, t, *_ in timed[k] if l == lang) for k in ("foreground", "background", "aside")]
+        layers = [" ".join(own(t) for l, t, *_ in timed[k] if l == lang or lang == "en")
+                  for k in ("foreground", "background", "aside")]
         return [normalize_words(x) if lang == "en" else normalize_chars(other, x) for x in layers if x]
     out["invented"] = {code: invented(refs(code), hyp_other), "en": invented(refs("en"), hyp_en)}
     quiet = [p for p in timed["foreground"] if p[4] < 0]
