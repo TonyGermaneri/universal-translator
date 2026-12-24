@@ -93,7 +93,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func showSampleCaptions() {
-        captions.showDemo(targetLanguage: settings.settings.targetLanguage, sourceLanguage: settings.settings.sourceLocale)
+        captions.showDemo(targetLanguage: settings.settings.targetLanguage, sourceLanguage: settings.settings.sourceLocale,
+                          twoWay: settings.settings.twoWayPair != nil)
         overlay.setShown(true)
     }
 

@@ -22,7 +22,9 @@ protocol SpeechEngine: AnyObject {
 final class SpeechPipeline: SpeechEngine {
     private let settings: SettingsStore
     private let captions: CaptionStore
-    private let translation: LiveTranslationController
+    private let translation: LiveCaptioning
+    /// Two-way captions' pair: each sentence keeps to one language (`TwoWayScript`); nil for one-way captions.
+    private var twoWay: TwoWayPair?
     private let recognizer: SpeechRecognizer
     private let log = Logger(subsystem: "UniversalTranslator", category: "pipeline")
 
@@ -59,7 +61,7 @@ final class SpeechPipeline: SpeechEngine {
     private let paused = OSAllocatedUnfairLock(initialState: false)
     private var pausedAt: Double?
 
-    init(settings: SettingsStore, captions: CaptionStore, translation: LiveTranslationController, recognizer: SpeechRecognizer,
+    init(settings: SettingsStore, captions: CaptionStore, translation: LiveCaptioning, recognizer: SpeechRecognizer,
          microphoneMuted: OSAllocatedUnfairLock<Bool>) {
         self.settings = settings
         self.captions = captions
@@ -84,6 +86,7 @@ final class SpeechPipeline: SpeechEngine {
 
     func start() async throws {
         let s = settings.settings
+        twoWay = s.twoWayPair
         guard await AudioCapture.requestPermission(for: s.audioSource) else { throw EngineError.microphoneDenied }
         let memory = MemoryEstimate.of(s)
         DebugLog.write("MEMORY estimate \(memory.bytes) of \(memory.physicalMemory)")   // checked by tier3
@@ -180,7 +183,7 @@ final class SpeechPipeline: SpeechEngine {
         lastResultAt = ProcessInfo.processInfo.systemUptime
         let tokens = Tokenizer.tokens(from: result.pieces, isFinal: result.isFinal,
                                       fallbackStart: result.start, fallbackEnd: result.end,
-                                      locale: settings.settings.sourceLocale)
+                                      locale: twoWay?.otherLocale ?? settings.settings.sourceLocale)
         DebugLog.write(String(format: "%@ %.2f-%.2f now=%.2f | %@", result.isFinal ? "FINAL   " : "volatile", result.start,
                               result.end, latest.time, result.text))
         if result.isFinal {
@@ -260,7 +263,8 @@ final class SpeechPipeline: SpeechEngine {
 
     /// Hands the utterance in progress (stable words only) to the translation controller.
     private func evaluate(flushAll: Bool = false) {
-        let (pending, stable) = transcript.pending()
+        let (all, allStable) = transcript.pending()
+        let (pending, stable, languageEnd) = keepingToOneLanguage(all, stableCount: allStable)
         var utteranceEnd: SourceFrontier.UtteranceEnd?
         if let b = boundary {
             if let resumed = b.resumedAt {
@@ -276,7 +280,7 @@ final class SpeechPipeline: SpeechEngine {
         // If the recognizer still hasn't finalized well after the turn ended, finish with what it has.
         let flush = flushAll || (latest.turnEnded && latest.time - latest.turnEndTime >= 1.2)
             || (pausedAt.map { ProcessInfo.processInfo.systemUptime - $0 >= 1.0 } ?? false)
-        let sentence = frontier.currentSentence(pending: pending, stableCount: stable, utteranceEnd: utteranceEnd,
+        let sentence = frontier.currentSentence(pending: pending, stableCount: stable, utteranceEnd: utteranceEnd ?? languageEnd,
                                                 flushAll: flush, now: latest.time)
         let speechEndedAgo: Double? = boundary.map { latest.time - $0.endOfSpeech } ?? (latest.isSpeaking ? nil : latest.silence)
         if utteranceEnd != nil, !sentence.isComplete {
@@ -285,8 +289,34 @@ final class SpeechPipeline: SpeechEngine {
         translation.update(sentence, speechEndedAgo: sentence.isComplete ? speechEndedAgo : nil,
                            speechEnd: sentence.isComplete ? speechEnd(of: sentence) : nil,
                            speechStartedAgo: pending.first.map { latest.time - $0.start })
-        let rest = pending.dropFirst(sentence.tokens.count).map(\.text).joined()
-        captions.liveSource = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        captions.liveSource = Self.liveSource(all.dropFirst(sentence.tokens.count), twoWay: twoWay)
+    }
+
+    /// The recognized words not yet in a sentence, for the original-speech line. Two-way: not those in the "Translate
+    /// to" language (that line keeps to the "I speak" one); they reach the translation line once part of a sentence.
+    static func liveSource(_ rest: ArraySlice<Token>, twoWay: TwoWayPair?) -> String {
+        if let twoWay, TwoWayScript.side(of: rest.map(\.text)) != twoWay.spokenSide { return "" }
+        return rest.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func keepingToOneLanguage(_ pending: [Token], stableCount: Int)
+        -> (tokens: [Token], stableCount: Int, end: SourceFrontier.UtteranceEnd?) {
+        let kept = Self.keepingToOneLanguage(pending, stableCount: stableCount, twoWay: twoWay)
+        if let clauses = kept.waitsForClauses { frontier.clauseGated = clauses }
+        return (kept.tokens, kept.stableCount, kept.end)
+    }
+
+    /// Two-way captions: the pending words up to where they change language (a turn the endpointer didn't split), and
+    /// the end of their sentence once they're settled; the sentence's language decides whether it waits for clauses.
+    /// One-way captions: all of them, unchanged (and the frontier keeps the speech language's clause rule).
+    static func keepingToOneLanguage(_ pending: [Token], stableCount: Int, twoWay: TwoWayPair?)
+        -> (tokens: [Token], stableCount: Int, end: SourceFrontier.UtteranceEnd?, waitsForClauses: Bool?) {
+        guard let twoWay else { return (pending, stableCount, nil, nil) }
+        let words = pending.map(\.text)
+        let clauses = SourceFrontier.waitsForClauses(in: twoWay.locale(TwoWayScript.side(of: words)))
+        let cut = TwoWayScript.sameSidePrefix(words)
+        guard cut < pending.count else { return (pending, stableCount, nil, clauses) }
+        return (Array(pending.prefix(cut)), min(stableCount, cut), stableCount >= cut ? .all : nil, clauses)
     }
 
     /// The controller finished translating an utterance; drop its words from the transcript.

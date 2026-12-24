@@ -129,7 +129,10 @@ private final class RecordingSynthesizer: AVSpeechSynthesizer {
         let final = frontier.currentSentence(pending: tokens, stableCount: 1, flushAll: true, now: 2)
         func receive(_ sentence: SourceFrontier.Sentence) async throws {
             translation.update(sentence)
-            let deadline = ContinuousClock.now + .seconds(5)
+            // Up to 30 s, as in CroatianLanguageTests: on CI (2026-12-23, macOS 15 build) this request, answered at
+            // once by TranslationReply, was still in flight after 5 s while the run's main-actor tests all started
+            // together. The loop returns as soon as the translation is done.
+            let deadline = ContinuousClock.now + .seconds(30)
             while translation.isBusy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
             try #require(!translation.isBusy)
         }

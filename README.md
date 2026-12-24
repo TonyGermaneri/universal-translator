@@ -8,6 +8,7 @@ It works like a simultaneous interpreter:
 - **Word order is handled automatically.** When the target language waits for the verb (Japanese, Korean, German), the translation waits for it too.
 - **It hears when a thought is finished.** A small end-of-turn model listens to intonation at every pause. Finished sentences are translated in full about 0.2 s after the speaker stops, and a hesitation mid-sentence doesn't cut the thought in two.
 - **A second pass reviews each finished utterance.** A stronger model re-translates it from the recognizer's final transcript, with the earlier sentences as context, and the caption is quietly corrected if the meaning changed.
+- **Two-way captions for a conversation.** With English and Japanese or Korean, one session can caption both languages: whatever is said in one is translated into the other, and each caption line keeps to one language.
 - **Spoken translations are optional.** Choose **Enable Speech** in the Mac menu bar to hear each finished translation once. **Speech Options** lets you switch between Apple voices and Supertonic 3, adjust the speaking rate, and preview voices in the target language.
 
 Everything runs on your Mac. The design follows the IWSLT 2025/2026 winning systems; see [docs/RESEARCH.md](docs/RESEARCH.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -24,6 +25,7 @@ There is also an [iPhone and iPad app](#iphone-and-ipad) with the same engine. I
   | --- | --- | --- |
   | NVIDIA Nemotron speech | 611 MB (Latin-script languages) or 664 MB (all languages) | Speech recognition |
   | Hy-MT2 1.8B | 1.1 GB (llama.cpp) or 1.9 GB (MLX) | Live translation |
+  | Hy-MT3 1.8B | 1.3 GB (llama.cpp) | Live translation (optional, instead of Hy-MT2 1.8B) |
   | Hy-MT2 7B | 4.6 GB (llama.cpp) or 4.2 GB (MLX) | Second pass (optional) |
   | [TranslateGemma 4B](https://huggingface.co/google/translategemma-4b-it) | 2.49 GB (llama.cpp) | Translation to and from Croatian |
   | Silero VAD and Smart Turn | 18 MB | Voice and end-of-turn detection (fetched automatically) |
@@ -49,6 +51,8 @@ On first launch the Settings window opens:
 1. Under **General**, download the **NVIDIA Nemotron** speech model. Apple Speech is used until it's downloaded. Nemotron warms up in the background when you select an input language or reopen the app. Settings shows the elapsed time and, after a completed load of that model, an estimated time remaining. You can start listening during warm-up. Subsequent sessions using the same model reuse it.
 2. For Croatian, select **Croatian (Croatia)** under **I speak** or **Croatian** under **Translate to**. Download **TranslateGemma 4B** when prompted. It translates both directions on-device. For other language pairs, download **Hy-MT2 1.8B** under **Translation** and, optionally, **Hy-MT2 7B**. Apple Translation is used until the live model is ready.
 3. Click **Start Listening** or press **⌃⌥⌘T**.
+
+For a conversation in two languages (English with Japanese or Korean), set them as **I speak** and **Translate to** and turn on **Two-way captions** under them. Two-way captions always use Nemotron's multilingual model (also on macOS 26: Apple Speech hears one language at a time), so it must be downloaded first. Spoken translations are off in two-way.
 
 On macOS 15 there's no Apple Speech or Apple Translation to fall back on: Settings → General lists the models to download under **Before you start**, and listening starts once they're in place.
 
@@ -86,7 +90,7 @@ CI builds both on macOS 26 only, so the macOS 15 path is checked on a macOS 15 M
 | --- | --- | --- | --- |
 | 1 | `Tests/tier1/run.sh` | Unit tests, including the app's engine choices on both systems: each decision takes `hasAppleModels`, so one Mac checks the macOS 15 and macOS 26 answers. `Tests/tier1/mutate.py SPEC.json` breaks each listed decision in turn and reports any that no test caught. | Every change (seconds) |
 | 2 | `Tests/tier2/check.sh [--network]` | Build and Mac health: floors, Package.resolved pins, the vendored mlx-swift, deployment target, weak FoundationModels, MLX shaders, signature, build stamp. `--network` checks that model downloads get through a TLS-inspecting proxy. | Every build (`build-app.sh` runs it) |
-| 3 | `Tests/tier3/run.py [--quick] [--speaker]` | The built app, live (about 20 minutes): first-run gate, Dock, overlay on each display, hover grip, reading aids, model import, transcript file, both engines, Japanese/Chinese/Korean → English limits, second pass, system audio, microphone (`--speaker` plays speech aloud). | Before changes to engines, audio or windows |
+| 3 | `Tests/tier3/run.py [--quick] [--speaker]` | The built app, live (about 20 minutes): first-run gate, Dock, overlay on each display, hover grip, reading aids, model import, transcript file, both engines, Japanese/Chinese/Korean → English limits, two-way captions (Japanese and Korean ⇄ English), second pass, memory release, system audio, microphone (`--speaker` plays speech aloud). | Before changes to engines, audio or windows |
 
 Tier 3 needs the models downloaded (Nemotron Latin and multilingual, Silero VAD, Smart Turn, both Hy-MT2 1.8B builds) and refuses to run while any copy of the app is running. A bug found while running the app gets a test in the tier that would have caught it.
 
@@ -180,11 +184,14 @@ mic / system audio / app ─▶ capture ─┬─▶ Silero VAD ─▶ turn dete
 | Live translator | Notes |
 | --- | --- |
 | **Hy-MT2 1.8B** (default) | Steadiest captions, with context. Live update p50 70–80 ms. |
+| Hy-MT3 1.8B | llama.cpp only. Better Japanese → English (live chrF 66.5, close to Hy-MT2 1.8B with the 7B second pass at 64.6, in 1.8 GB instead of 6.5 GB); worse English → Japanese live (46.4 vs 50.7). |
 | Apple Translation | No download and fast, but it can't continue a prefix, so captions change more. |
 | Apple Intelligence model | On-device LLM with context; slower. |
 | LM Studio | Any OpenAI-compatible server. **Fast mode** uses raw completions with the model's chat template (detected from its name: ChatML, Qwen 3, Llama 3, Gemma, Mistral, Phi, Hy-MT2) and continues the committed translation like the built-in engine. Unknown models use the chat API. |
 
 Second pass: Hy-MT2 7B (default), Hy-MT2 1.8B, Apple Translation high fidelity, Apple Intelligence, LM Studio, or off.
+
+The translation models are freed from memory 90 seconds after listening stops, and the 7B second pass as soon as macOS reports memory pressure while listening (live captions go on with the 1.8B).
 
 The Hy-MT2 models run on **llama.cpp** (default) or **MLX** (Settings → Translation → Engine), each with its own download. In the app llama.cpp is faster: live p50 70–84 ms vs 85–108 ms, and final captions 26–75 ms sooner. MLX's 8-bit 1.8B is closer to Tencent's full-precision model, but no steadier on screen. Details in [RESEARCH.md](docs/RESEARCH.md#3-translation-models).
 
@@ -211,6 +218,17 @@ M4, `scripts/evaluate.py --source <locale> --revision off`, the same four passag
 | Korean → English | WER 11.2% (CER 0.8%: spacing) | 5.0 s | 0.54 s | 64.4 | 65.6 |
 
 Japanese, Chinese and Korean captions come a clause at a time: the translator gets the speaker's words up to the last comma or full stop (or after 16 words without one). Japanese and Chinese, written without spaces, are split into words first. Word by word was faster (Japanese 2.5 s) but English made from half a clause in a verb-final language was often wrong and stayed on screen (chrF 56.1); waiting for the whole utterance, as before, took 6.3 s on average and 31 s for a 30-second run-on. Japanese turns end on the audio that follows the speaker's pause rather than on inserted silence, which cost the next turn its first word (三月の出荷 → の出荷); its final captions come about 0.26 s later for it. With the Hy-MT2 7B second pass (`--revision localLLMLarge`), the captions as finally shown score 64.6 for Japanese, 64.2 for Chinese and 66.2 for Korean, revised a median 2–3 s after they first appear; the app then uses about 6.4 GB of memory instead of 1.6 GB (Settings → Translation shows the expected memory for the chosen models against your Mac's, as a bar that turns amber and red when little is left for other apps). chrF varies by about 4 between identical runs, because recognition does. Nemotron's own zh-TW setting writes only `<unk>`, so Taiwanese (and Hong Kong) speech is recognized as Mandarin and shown in Traditional characters; its errors are mostly Taiwanese words (快取, 伺服器).
+
+### Measured: two-way captions
+
+M4, macOS 15, `scripts/evaluate.py --mixed --two-way --revision off` (llama.cpp, Hy-MT2 1.8B): the passages' segments alternate between English (Samantha) and the other language's voice, as an interpreter would, plus one-word replies in Japanese. chrF is scored against the other language's passage text.
+
+| Pair | Parts heard in the right language | Recognition | Into English: chrF, first caption | From English: chrF, first caption |
+| --- | --- | --- | --- | --- |
+| Japanese ⇄ English | 37 of 42 | CER 2.0 %, WER 1.6 % | 61.8, 4.3 s | 48.7, 1.9 s |
+| Korean ⇄ English | 25 of 26 | CER 3.4 %, WER 1.2 % | 63.3, 5.2 s | 46.9, 2.2 s |
+
+Nemotron runs on its "auto" prompt and restarts after every turn: without the restart, Japanese right after English lost its first words (CER 13.6 %). Its own language tag is almost never written while streaming, so each turn's language comes from its script (kana and kanji, or hangul, against Latin letters); a few English words inside a Japanese sentence (「このPDFを…」) stay part of it. Most misses are one-word replies (はい, "Right.") that came out empty, which happens one-way too. Chinese isn't offered yet: mainland Chinese scored CER 4.5 % (one English turn swallowed the start of the Chinese after it), and English into Traditional Chinese chrF 13.
 
 ## The overlay
 
@@ -269,10 +287,13 @@ The menu bar menu shows whether anything leaves the Mac. It also switches what t
 
 `--source ja-JP`, `zh-CN`, `zh-TW` or `ko-KR` speaks the same passages in that language (voices Kyoko, Tingting, Meijia, Yuna) and captions them in English by default; each language's passages are the reference translation for the others.
 
+`--mixed` plays English and another language alternating in one file (Japanese by default; the speech language, or the caption language for English speech) and reports, per spoken part, which language it came out in, plus recognition in each. `--two-way` turns on the app's two-way captions and adds, per spoken language, how many sentences were captioned in the other language, their chrF and the first-caption lag. `--offer zh` measures a pair the app doesn't offer yet.
+
 ```sh
 scripts/evaluate.py --target de --recognizer appleSpeech --vad energy --turn off --revision off
 scripts/evaluate.py --source ja-JP --revision off --engine mlx
 scripts/evaluate.py --target ja --live lmStudio --lmstudio-url http://localhost:1234 --lmstudio-model qwen/qwen3-8b
+scripts/evaluate.py --mixed --two-way --source ko-KR --target en --revision off
 ```
 
 Debug hooks (environment variables):
@@ -295,6 +316,9 @@ Debug hooks (environment variables):
 | `UT_TRANSCRIPTS_DIR` | Saves transcripts here instead of Documents › Universal Translator |
 | `UT_PHYSICAL_MEMORY=<GB>` | The memory the Settings memory bar measures against (to see a 16 or 8 GB Mac) |
 | `UT_PREVIEW_DIR` (tier 1) | Saves the memory bar's offscreen renderings as PNGs |
+| `UT_NEMOTRON_PROMPT=auto\|<locale>` | Runs the multilingual Nemotron with that language prompt (evaluate.py `--prompt`) |
+| `UT_NEMOTRON_TURN_RESET=1` | Restarts Nemotron's stream after every turn (evaluate.py `--turn-reset`) |
+| `UT_TWO_WAY_LANGUAGES=zh,…` | Offers two-way captions for these languages too, to measure them (evaluate.py `--offer`) |
 
 `llm-bench` measures the on-device models outside the app. Build it with `xcodebuild build -scheme llm-bench -configuration Release -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode`, then run `.build/xcode/Build/Products/Release/llm-bench` with `DYLD_FRAMEWORK_PATH=.build/xcode/Build/Products/Release`:
 
@@ -322,16 +346,18 @@ Sources/TranslatorCore/        platform-independent logic (unit tested)
   PromptTemplate.swift         chat templates for raw completions (LM Studio fast mode)
   Prompts.swift, Glossary.swift, VoiceActivityDetector.swift, OpenAICompatibleClient.swift,
   SentenceBoundary.swift, SubtitleExporter.swift
+  TwoWayScript.swift           two-way captions: each word's language from its script, where a turn changes language
 Sources/LocalLLM/              CompletionRunner contract, and the llama.cpp runner: cache reuse, token healing, SSBD, valid UTF-8, stop strings
 Sources/LocalMLX/              the same on MLX (MLXRunner), and a byte-level BPE tokenizer matching Hugging Face's
 Sources/UniversalTranslator/   the Mac app (most of it also compiled into the iOS app)
   App/          AppController, TranslatorController (start/stop/pause/restart), menu bar
   Audio/        microphone and system-audio capture, Silero/Smart Turn endpointer, conversion (+ file playback)
   Engine/       SpeechPipeline, SpeechRecognizer (Apple), NemotronRecognizer
-  Translation/  LiveTranslationController, translators (Apple, Apple Intelligence, LM Studio), LocalModels
+  Translation/  LiveTranslationController, TwoWayRouter (two-way: a controller per direction), translators (Apple,
+                Apple Intelligence, LM Studio), LocalModels, ModelRelease (freeing models)
   Overlay/      CaptionStore (sentences, effects, reading timing), OverlayController (window), OverlayView
   Transcript/   transcript window
-  Settings/     settings model/persistence, privacy status, and the SwiftUI settings window
+  Settings/     settings model/persistence (TwoWay: the two-way pair), privacy status, and the SwiftUI settings window
   Support/      Platform (what differs between macOS and iOS), debug log, hotkeys
 Sources/AppDependencies/       the package product the iOS project links (re-exports the libraries above)
 iOS/UniversalTranslator/       the iPhone/iPad app: full-screen captions, controls, settings screens

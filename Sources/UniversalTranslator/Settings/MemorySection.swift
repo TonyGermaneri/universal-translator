@@ -51,7 +51,7 @@ struct MemorySection: View {
         case .tight:
             return "Tight with a meeting app and a browser open: if things slow down, turn the second pass off. " + base
         case .tooMuch:
-            return "More than this \(Platform.deviceName) can spare alongside other apps: turn the second pass off, or use Hy-MT2 1.8B for it. " + base
+            return "More than this \(Platform.deviceName) can spare alongside other apps: turn the second pass off, or use the live model again for it. " + base
         }
     }
 }

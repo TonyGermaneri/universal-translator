@@ -46,6 +46,8 @@ enum EngineError: LocalizedError {
     case microphoneDenied
     /// Before macOS 26 there's no Apple Speech or Translation to fall back on: these models must be downloaded first.
     case modelsRequired([String])
+    /// Two-way captions on macOS 26: Apple Speech can't stand in for Nemotron's multilingual model.
+    case twoWayModelRequired(String)
 
     var errorDescription: String? {
         switch self {
@@ -59,6 +61,8 @@ enum EngineError: LocalizedError {
                 : "Microphone access is off. Enable it in Settings → Privacy & Security → Microphone."
         case .modelsRequired(let names):
             return "Download \(names.joined(separator: " and ")) in Settings → General to start listening. Apple's built-in speech recognition and translation need macOS 26."
+        case .twoWayModelRequired(let name):
+            return "Two-way captions need \(name), which hears both languages at once. Download it in Settings → General to start listening."
         }
     }
 }

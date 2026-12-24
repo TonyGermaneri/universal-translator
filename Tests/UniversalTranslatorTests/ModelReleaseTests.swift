@@ -118,7 +118,7 @@ private final class FakeRunner: CompletionRunner {
         let idle = IdleRelease(delay: .milliseconds(50)) { released += 1 }
         idle.listeningStopped()
         #expect(released == 0)
-        for _ in 0..<500 where released == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where released == 0 { try? await Task.sleep(for: .milliseconds(10)) }
         #expect(released == 1)
     }
 
@@ -238,8 +238,9 @@ private final class FakeRunner: CompletionRunner {
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
-        // Up to 10 s: a loaded CI runner is slow, and the check returns as soon as it holds.
-        for _ in 0..<1000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        // Up to 30 s: a loaded CI runner is slow (a close here took 7.4 s on 2026-12-23), and the check returns as
+        // soon as it holds.
+        for _ in 0..<3000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
         #expect(condition())
     }
 }

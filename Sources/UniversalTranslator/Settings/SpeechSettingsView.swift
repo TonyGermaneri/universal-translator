@@ -13,6 +13,8 @@ struct SpeechSettingsView: View {
             } footer: {
                 Text(store.settings.translation.backend == .none
                      ? "Choose a translator in Translation settings to hear translations."
+                     : store.settings.twoWayPair != nil
+                     ? "Off while two-way captions are on (Settings → General → Languages)."
                      : "Read each finished translation aloud using an on-device voice.")
             }
 

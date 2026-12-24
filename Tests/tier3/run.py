@@ -9,6 +9,9 @@ checks behind the macOS 15 port and the Dock icon.
   overlay_grip     hovering over the captions shows the move grip; it leaves with the pointer; none when locked
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
+  mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
+  two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
+                   heard in its own language, each language's sentences captioned in the other (limits in TWO_WAY)
   engine_llamacpp  Nemotron + Silero VAD + Smart Turn + Hy-MT2 1.8B (llama.cpp), scripts/evaluate.py's passages
   engine_mlx       the same with Hy-MT2 1.8B on MLX
   to_english_llamacpp  Japanese, Chinese and Korean speech (Kyoko, Tingting, Meijia, Yuna) to English captions on llama.cpp:
@@ -30,6 +33,7 @@ Build first (scripts/build-app.sh). Needs the models downloaded; a test that can
 listed at the end. One run at a time: it refuses to start while any copy of the app is running.
 """
 import argparse
+import collections
 import importlib.util
 import json
 import os
@@ -385,6 +389,149 @@ def test_reading_aid_settings(work, args):
     return "pickers in General (" + ", ".join(results) + "), only a note in Overlay Appearance"
 
 
+def test_translation_settings(work, args):
+    """Settings → Translation opens on settings saved before its redesign showing what they load (one Live
+    translation choice over the stored backend and live model; Hy-MT3 greyed out on MLX; rows only for the models in
+    use; TranslateGemma for Croatian), and leaves them as saved: the picker is a view over them, not a migration."""
+    cases = [
+        ("old default", {}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=hyMT2 ", "offered=hyMT3,hyMT2,", "second=localLLMLarge ", "rows=hy-mt2-1.8b-q4,hy-mt2-7b-q4 ", "engine=advanced"]),
+        ("hy-mt3 alone", {}, {"backend": "localLLM", "revision": "off", "localEngine": "llamaCpp", "liveModel": "hyMT3"},
+         ["live=hyMT3 ", "second=off ", "rows=hy-mt3-1.8b-q4 "]),
+        ("hy-mt3 on mlx", {}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "mlx", "liveModel": "hyMT3"},
+         ["live=hyMT2 ", "offered=hyMT3(disabled),hyMT2,", "rows=hy-mt2-1.8b-mlx-8bit,hy-mt2-7b-mlx-4bit "]),
+        ("lm studio + 1.8B", {}, {"backend": "lmStudio", "revision": "localLLMSmall", "localEngine": "llamaCpp", "liveModel": "hyMT3"},
+         ["live=lmStudio ", "second=localLLMSmall ", "rows=hy-mt3-1.8b-q4 "]),
+        ("translation off", {}, {"backend": "none", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=off ", "rows= "]),
+        ("croatian", {"targetLanguage": "hr"}, {"backend": "localLLM", "revision": "localLLMLarge", "localEngine": "llamaCpp"},
+         ["live=translateGemma ", "offered=translateGemma,", "second=off ", "rows=translategemma-4b-q4 ", "engine=hidden"]),
+    ]
+    for name, fields, translation, expected in cases:
+        log = os.path.join(work, f"translation-settings-{name.replace(' ', '-')}.log")
+        settings(translation=dict(translation), **fields)
+        launch({"UT_DEBUG_LOG": log, "UT_OPEN": "settings", "UT_SETTINGS_SECTION": "translation"})
+        shown = wait_for(log, r"TRANSLATION SETTINGS", 20)
+        time.sleep(1)
+        quit_app()
+        text = open(log, encoding="utf-8").read() if os.path.exists(log) else ""
+        assert shown, f"{name}: the Translation page didn't show: {text.strip()[-300:]}"
+        line = re.findall(r"TRANSLATION SETTINGS (.*)", text)[0] + " "
+        for part in expected:
+            assert part in line, f"{name}: expected {part!r} in {line!r}"
+        saved = subprocess.run(["defaults", "export", SUITE, "-"], capture_output=True, check=True).stdout
+        stored = json.loads(plistlib.loads(saved)["settings.v1"])["translation"]
+        changed = {k: (v, stored.get(k)) for k, v in translation.items() if stored.get(k) != v}
+        assert not changed, f"{name}: opening the page changed saved settings {changed}"
+    return f"{len(cases)} saved settings shown as what they load, none changed"
+
+
+def test_mixed_scoring(work, args):
+    """evaluate.py --mixed's scoring, on a made-up log (no app): which language a turn came out in, the split of a
+    turn's text into Japanese and English, and the turn each spoken part is matched to by time. Checked to fail with
+    digits always sent to English, and with turns matched by start time only."""
+    e = evaluate
+    for name in list(e.MIXED_FIRST) + ["short"]:
+        script = e.mixed_script(name)
+        if {l for l, _, _ in script} != {"en", "ja"} or any(not t for _, t, _ in script):
+            raise AssertionError(f"{name}: the mixed script isn't both languages")
+    for text, lang in [("はい。", "ja"), ("Yes.", "en"), ("次のミーティングはZoomでやりましょう。", "ja"),
+                       ("CPUの使用率が高いですね。", "ja"), ("OK.", "en"), ("Sure, I'll send it.", "en"),
+                       ("", None), (" 。", None)]:
+        if e.script_language(text) != lang:
+            raise AssertionError(f"{text!r} read as {e.script_language(text)}, not {lang}")
+    ja, en = e.split_by_script("3月の出荷です。 We cut it to 200 milliseconds.")
+    if ja != "3月の出荷です。" or en != "We cut it to 200 milliseconds":
+        raise AssertionError(f"split {ja!r} / {en!r}")
+    timed = [("en", "Yes.", 0.0, 0.5), ("ja", "はい。", 1.3, 1.9), ("en", "Right.", 2.7, 3.2)]
+    # Turns run from the previous turn's end, so the first covers the pause after "Yes." and the second starts there.
+    turns = [{"start": 0.0, "end": 1.2}, {"start": 1.2, "end": 2.6}, {"start": 2.6, "end": 3.9}]
+    if e.assign_turns(timed, turns) != [(0, False), (1, False), (2, False)]:
+        raise AssertionError(f"turns matched {e.assign_turns(timed, turns)}")
+    if e.assign_turns(timed, [{"start": 0.0, "end": 2.0}])[0][1] is not True:
+        raise AssertionError("a turn over both languages wasn't marked")
+    log = '[  1.00] NEMOTRON lang {"end":1.2,"start":0,"tag":"en-US","text":"Yes."}\n'
+    if e.parse(log)["langs"] != [{"end": 1.2, "start": 0, "tag": "en-US", "text": "Yes."}]:
+        raise AssertionError("the NEMOTRON lang line wasn't parsed")
+    return "script, split, matching and log line as expected"
+
+
+# Two-way captions (evaluate.py --mixed --two-way: the passages' segments alternating between English (Samantha) and the
+# other language's voice, plus one-word replies in Japanese; llama.cpp, Hy-MT2 1.8B, no second pass). The measurement
+# behind the design (2026-12-23, test hooks: auto prompt, reset every turn): Japanese language by script 37/42 parts (the
+# misses one-word replies that came out empty, and one turn the endpointer didn't split), CER 1.8 %, English WER
+# 1.6 %, first caption 4.6 s (ja → en) and 2.0 s (en → ja) after the speaker starts, as one-way. Through the setting
+# (2026-12-23, all passages; chrF against the other language's passage text, varying by about 4 between runs):
+#   ja-JP  37/42, CER 2.0 %, WER 1.6 %; ja → en chrF 61.8 at 4.3 s, en → ja 48.7 at 1.9 s (25 sentences each)
+#   ko-KR  25/26, CER 3.4 %, WER 1.2 %; ko → en chrF 63.3 at 5.2 s (the monologue waits for the 16-word fallback,
+#          11 s, as one-way), en → ko 46.9 at 2.2 s
+# Not offered: zh-CN 26/26, CER 4.5 % (an English turn swallowed the start of the Chinese after it), zh → en 61.2,
+# en → zh 40.2; zh-TW en → zh chrF 13.3.
+TWO_WAY = {  # speech locale: limits; spoken language: (chrF floor of its captions in the other, first-caption lag ms)
+    "ja-JP": {"script": 0.83, "cer": 0.04, "wer": 0.04, "ja": (55, 6500), "en": (42, 3500)},
+    "ko-KR": {"script": 0.83, "cer": 0.06, "wer": 0.04, "ko": (56, 7500), "en": (40, 3500)},
+}
+TWO_WAY_WRONG = 0.1   # sentences captioned in their own language, or not at all
+
+
+def test_two_way(work, args):
+    """English and Japanese (and Korean) alternating through the app's two-way setting (no test hooks): Nemotron on
+    its auto prompt with a reset after every turn, each spoken part coming out in its own script, and each language's
+    sentences captioned in the other. --quick: Japanese only, the meeting and the one-word replies."""
+    require_models(("Nemotron (all languages)", "nemotron-asr-multilingual-560ms"), *list(NEEDED.items())[1:],
+                   LIVE["llamaCpp"])
+    results = []
+    for locale, limits in TWO_WAY.items():
+        if args.quick and locale != "ja-JP":
+            continue
+        code, name = locale.split("-")[0], evaluate.LANGUAGE_NAMES[locale.split("-")[0]]
+        logs = os.path.join(work, f"two-way-{locale}")
+        passages = ["meeting", "short"] if args.quick else evaluate.mixed_names(locale)
+        run_evaluate("llamaCpp", logs, passages, "--mixed", "--two-way", "--source", locale, "--target", "en")
+        totals, refs, directions = collections.Counter(), {"other": ([], []), "en": ([], [])}, \
+            collections.defaultdict(lambda: collections.defaultdict(list))
+        for p in passages:
+            label = f"{locale} {p}"
+            slept = os.path.join(logs, f"{p}.slept.txt")
+            assert not os.path.exists(slept), f"{label}: the Mac slept {open(slept).read().strip()} s during the passage: rerun it"
+            log = open(os.path.join(logs, f"{p}.log"), encoding="utf-8").read()
+            assert "ENDPOINT vad=silero turn=smart-turn" in log, f"{label}: not on Silero VAD + Smart Turn"
+            assert f"TWOWAY {name} ⇄ English" in log, f"{label}: two-way captions didn't start"
+            assert "NEMOTRON prompt auto reset=true defer=false" in log, \
+                f"{label}: Nemotron isn't on its auto prompt with a reset per turn"
+            timed = [tuple(t) for t in json.load(open(os.path.join(logs, f"{p}.timed.json"), encoding="utf-8"))]
+            scores = evaluate.mixed_scores(p, timed, evaluate.parse(log), locale)
+            totals.update(scores["totals"])
+            for key in ("other", "en"):
+                if key in scores:
+                    refs[key][0].append(scores[key][0]), refs[key][1].append(scores[key][1])
+            for lang, d in scores["directions"].items():
+                for k, v in d.items():
+                    directions[lang][k] += v if isinstance(v, list) else [v]
+        script = totals["script_ok"] / totals["parts"]
+        assert script >= limits["script"], f"{locale}: language by script {totals['script_ok']}/{totals['parts']} " \
+                                           f"parts (limit {limits['script']:.0%})"
+        cer = evaluate.cer(locale, "".join(refs["other"][0]), "".join(refs["other"][1]))[0]
+        wer = evaluate.wer(" ".join(refs["en"][0]), " ".join(refs["en"][1]))[0]
+        assert cer <= limits["cer"], f"{locale}: {name} CER {cer:.1%} (limit {limits['cer']:.0%})"
+        assert wer <= limits["wer"], f"{locale}: English WER {wer:.1%} (limit {limits['wer']:.0%})"
+        results.append(f"{locale} script {totals['script_ok']}/{totals['parts']} CER {cer:.1%} WER {wer:.1%}")
+        for lang in (code, "en"):
+            d, into = directions[lang], "en" if lang == code else code
+            n, wrong = sum(d["sentences"]), sum(d["wrong"]) + sum(d["untranslated"])
+            assert n, f"{locale}: no {lang} sentence finished"
+            assert wrong <= max(1, TWO_WAY_WRONG * n), f"{lang} → {into}: {wrong} of {n} sentences not captioned in {into}"
+            floor, lag_limit = limits[lang]
+            score = evaluate.chrf(" ".join(x for x in d["reference"] if x), " ".join(x for x in d["captions"] if x))
+            assert d["lags"], f"{lang} → {into}: no sentence has a speech start"
+            lag = sum(d["lags"]) / len(d["lags"])
+            assert score >= floor, f"{lang} → {into}: chrF {score:.1f} (floor {floor})"
+            assert lag <= lag_limit, f"{lang} → {into}: first caption {lag / 1000:.1f} s after the speaker starts " \
+                                     f"(limit {lag_limit / 1000:.1f} s)"
+            results.append(f"{lang} → {into} {n} sentences chrF {score:.1f} lag {lag / 1000:.1f} s")
+    return "; ".join(results)
+
+
 def test_stall_capture(work, args):
     """The engine tests' evidence for a stuck app: evaluate.py samples an app whose log has gone quiet, and one that
     doesn't quit when asked, then kills it. Checked with a stand-in app that logs once, then ignores everything."""
@@ -395,7 +542,8 @@ def test_stall_capture(work, args):
     os.chmod(fake, 0o755)
     opts = argparse.Namespace(source="en-US", voice="Samantha", tail=9.0, keep_logs=os.path.join(work, "stuck"), target="ja",
                               live="localLLM", revision="off", engine="llamaCpp", stability=0.5, vad="silero", turn="on",
-                              recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic")
+                              recognizer="nemotron", lmstudio_url="", lmstudio_model="", lmstudio_template="automatic",
+                              live_model="hyMT2", prompt=None, turn_reset=False, two_way=False, offer=None)
     real = evaluate.APP
     evaluate.APP = fake
     try:
@@ -944,11 +1092,12 @@ def test_mic(work, args):
 
 TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay_display", test_overlay_display),
          ("overlay_grip", test_overlay_grip), ("reading_aid", test_reading_aid),
-         ("reading_aid_settings", test_reading_aid_settings), ("model_import", test_model_import),
-         ("stall_capture", test_stall_capture), ("transcript", test_transcript),
+         ("reading_aid_settings", test_reading_aid_settings), ("translation_settings", test_translation_settings),
+         ("model_import", test_model_import),
+         ("mixed_scoring", test_mixed_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
-         ("to_english_mlx", test_to_english_mlx), ("second_pass", test_second_pass),
+         ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("second_pass", test_second_pass),
          ("memory_release", test_memory_release), ("memory_pressure", test_memory_pressure),
          ("memory_squeeze", test_memory_squeeze), ("memory_reconfigure", test_memory_reconfigure),
          ("memory_pressure_reenable", test_memory_pressure_reenable),

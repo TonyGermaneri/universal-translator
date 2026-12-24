@@ -75,6 +75,7 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
         settings.observe { [weak self] old, new in
             let changedVoice = old.speech.voices != new.speech.voices || old.speech.supertonicVoices != new.speech.supertonicVoices
             if old.targetLanguage != new.targetLanguage || old.translation.backend != new.translation.backend
+                || old.twoWayPair != new.twoWayPair
                 || old.speech.model != new.speech.model || (old.speech.enabled && !new.speech.enabled)
                 || (self?.isPreviewing == true && changedVoice) {
                 self?.stop()
@@ -169,10 +170,15 @@ final class SpeechOutput: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDe
         enqueue(previewText, preview: true)
     }
 
+    /// Whether a finished translation is read aloud. Never for two-way captions in this version: translations go both
+    /// ways, and the voice would be heard again as speech.
+    nonisolated static func speaks(_ text: String, language: String, in s: AppSettings) -> Bool {
+        s.speech.enabled && s.twoWayPair == nil && s.targetLanguage == language && s.translation.backend != .none
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func speakTranslation(_ text: String, language: String) {
-        let s = settings.settings
-        guard s.speech.enabled, s.targetLanguage == language, s.translation.backend != .none,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard Self.speaks(text, language: language, in: settings.settings) else { return }
         if isPreviewing { stop() }
         enqueue(text, preview: false)
     }

@@ -7,6 +7,8 @@ final class TranslatorController {
     let settings: SettingsStore
     let captions: CaptionStore
     let translation: LiveTranslationController
+    /// Two-way captions' other direction ("Translate to" → "I speak"); unused for one-way captions.
+    let reverseTranslation: LiveTranslationController
     let speech: SpeechOutput
     private let log = Logger(subsystem: "UniversalTranslator", category: "controller")
 
@@ -28,6 +30,7 @@ final class TranslatorController {
         self.captions = captions
         speech = SpeechOutput(settings: settings)
         translation = LiveTranslationController(captions: captions, settings: settings)
+        reverseTranslation = LiveTranslationController(captions: captions, settings: settings)
         translation.onFinalTranslation = { [weak self] text, language in
             guard let self, self.transition == nil, self.captions.status == .listening else { return }
             self.speech.speakTranslation(text, language: language)
@@ -47,6 +50,7 @@ final class TranslatorController {
             await transition?.value
             guard !isListening else { return }
             translation.releaseTranslators()
+            reverseTranslation.releaseTranslators()
             LocalModelStore.shared.unloadTranslationModels(reason: reason)
         }
     }
@@ -59,8 +63,9 @@ final class TranslatorController {
         case .secondPass:
             // Everything but the live model: also any model loaded but no longer used.
             let secondPass = translation.dropSecondPass()
-            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse, reason: "pressure",
-                                                           pausedSecondPass: secondPass)
+            let reverseSecondPass = reverseTranslation.dropSecondPass()
+            LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse + reverseTranslation.modelsInUse,
+                                                           reason: "pressure", pausedSecondPass: secondPass ?? reverseSecondPass)
         case .all:
             idleRelease.listeningStarted() // nothing left for the timer to do
             releaseModels(reason: "pressure")
@@ -70,7 +75,7 @@ final class TranslatorController {
     /// A transcript file per listening session (start to stop; pauses and engine restarts don't split it).
     private func beginTranscript(_ s: AppSettings) {
         guard s.saveTranscript else { return }
-        transcript.begin(languages: "\(LanguageNames.name(s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))")
+        transcript.begin(languages: s.twoWayPair?.title ?? "\(LanguageNames.name(s.sourceLocale)) → \(LanguageNames.name(s.targetLanguage))")
     }
 
     func toggle() {
@@ -111,11 +116,24 @@ final class TranslatorController {
     private func startEngine() async throws {
         captions.status = .preparing("Preparing translation…")
         try checkRequiredModels()
-        try await translation.configure(secondPassAllowed: ModelRelease.allowsSecondPass(pressure?.level ?? .normal))
+        let secondPassAllowed = ModelRelease.allowsSecondPass(pressure?.level ?? .normal)
+        let captioning: LiveCaptioning
+        if let pair = settings.settings.twoWayPair {
+            // Two-way: a controller per direction, sharing the loaded models.
+            let directions = LiveTranslationController.Direction.both(pair, settings: settings.settings)
+            try await translation.configure(secondPassAllowed: secondPassAllowed, direction: directions.forward)
+            try await reverseTranslation.configure(secondPassAllowed: secondPassAllowed, direction: directions.reverse)
+            captioning = TwoWayRouter(pair: pair, forward: translation, reverse: reverseTranslation)
+            DebugLog.write("TWOWAY \(pair.title)")
+        } else {
+            try await translation.configure(secondPassAllowed: secondPassAllowed)
+            reverseTranslation.releaseTranslators()
+            captioning = translation
+        }
         try Task.checkCancellation()
         let recognizer = makeRecognizer()
         DebugLog.write("RECOGNIZER \(recognizer.name)")
-        let engine = SpeechPipeline(settings: settings, captions: captions, translation: translation,
+        let engine = SpeechPipeline(settings: settings, captions: captions, translation: captioning,
                                     recognizer: recognizer, microphoneMuted: speech.microphoneMuted)
         self.engine = engine
         try await engine.start()
@@ -123,12 +141,19 @@ final class TranslatorController {
     }
 
     private func makeRecognizer() -> SpeechRecognizer {
-        let kind = Self.recognizer(chosen: settings.settings.recognizer,
-                                   nemotronReady: LocalModelStore.shared.isDownloaded(.nemotron(for: settings.settings.sourceLocale)),
+        let s = settings.settings
+        let kind = Self.recognizer(for: s, nemotronReady: LocalModelStore.shared.isDownloaded(.speech(for: s)),
                                    hasAppleModels: Platform.hasAppleModels)
         if #available(macOS 26, *), kind == .appleSpeech { return AppleRecognizer() }
         // Before macOS 26 Nemotron is the only recognizer; `checkRequiredModels()` made sure it's downloaded.
-        return NemotronRecognizer()
+        return NemotronRecognizer(twoWay: s.twoWayPair)
+    }
+
+    /// Nemotron for two-way captions (`checkRequiredModels()` made sure it's downloaded); otherwise
+    /// `recognizer(chosen:nemotronReady:hasAppleModels:)`.
+    nonisolated static func recognizer(for s: AppSettings, nemotronReady: Bool, hasAppleModels: Bool) -> SpeechRecognizerKind {
+        s.twoWayPair != nil ? .nemotron
+            : recognizer(chosen: s.recognizer, nemotronReady: nemotronReady, hasAppleModels: hasAppleModels)
     }
 
     /// Apple Speech when it's chosen or while Nemotron isn't downloaded, if the system has it; otherwise Nemotron.
@@ -139,19 +164,27 @@ final class TranslatorController {
     /// Before macOS 26 there's no Apple Speech or Translation to use while Nemotron or Hy-MT2 isn't downloaded, so
     /// listening needs them first.
     private func checkRequiredModels() throws {
-        guard !Platform.hasAppleModels else { return }
-        let missing = Self.requiredModels(for: settings.settings).filter { !LocalModelStore.shared.isDownloaded($0) }
-        if !missing.isEmpty { throw EngineError.modelsRequired(missing.map(\.name)) }
+        let missing = Self.modelsNeededToStart(for: settings.settings, hasAppleModels: Platform.hasAppleModels).filter { !LocalModelStore.shared.isDownloaded($0) }
+        guard let first = missing.first else { return }
+        if Platform.hasAppleModels { throw EngineError.twoWayModelRequired(first.name) }
+        throw EngineError.modelsRequired(missing.map(\.name))
     }
 
     /// The downloads listening needs where nothing can stand in for them (before macOS 26): Nemotron for the speech
     /// language, and the live Hy-MT2 model when it's the live translator.
     nonisolated static func requiredModels(for s: AppSettings) -> [LocalModel] {
-        var required: [LocalModel] = [.nemotron(for: s.sourceLocale)]
+        var required: [LocalModel] = [.speech(for: s)]
         if s.translation.backend == .localLLM || s.translation.backend.needsAppleModels {
             required.append(.live(for: s))
         }
         return required
+    }
+
+    /// The downloads listening can't start without: `requiredModels(for:)` before macOS 26; on macOS 26 only
+    /// Nemotron for two-way captions (Apple Speech can't stand in: it hears one language).
+    nonisolated static func modelsNeededToStart(for s: AppSettings, hasAppleModels: Bool) -> [LocalModel] {
+        if !hasAppleModels { return requiredModels(for: s) }
+        return s.twoWayPair != nil ? [.speech(for: s)] : []
     }
 
     private func closeEngine() async {
@@ -206,7 +239,7 @@ final class TranslatorController {
 
     /// Restarts listening when a setting that the running engine depends on changes.
     private func settingsChanged(_ old: AppSettings, _ new: AppSettings) {
-        if old.sourceLocale != new.sourceLocale || old.recognizer != new.recognizer {
+        if old.sourceLocale != new.sourceLocale || old.recognizer != new.recognizer || old.twoWayPair != new.twoWayPair {
             LocalModelStore.shared.selectSpeechModel(for: new)
         }
         if case .error = captions.status, !isListening { captions.status = .idle }
@@ -217,12 +250,14 @@ final class TranslatorController {
         let needsRestart = old.sourceLocale != new.sourceLocale
             || old.recognizer != new.recognizer
             || old.targetLanguage != new.targetLanguage
+            || old.twoWayPair != new.twoWayPair
             || old.inputDeviceUID != new.inputDeviceUID
             || old.audioSource != new.audioSource
             || old.sourceAppBundleID != new.sourceAppBundleID
             || old.translation.backend != new.translation.backend
             || old.translation.revision != new.translation.revision
             || old.translation.localEngine != new.translation.localEngine
+            || old.translation.liveModel != new.translation.liveModel
             || old.timing.stability != new.timing.stability
             || old.timing.neuralVAD != new.timing.neuralVAD
             || old.timing.smartTurn != new.timing.smartTurn

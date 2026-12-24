@@ -33,8 +33,9 @@ private final class MutedPlaybackCheck: SpeechAudioPlayer {
         SettingsStore(defaults: UserDefaults(suiteName: "SupertonicSpeechTests-\(UUID())")!)
     }
 
+    /// Up to 30 s: a loaded CI runner is slow, and the check returns as soon as it holds.
     private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(30)
         while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try #require(condition())
     }

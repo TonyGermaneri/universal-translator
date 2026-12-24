@@ -27,6 +27,22 @@ final class CaptionStore {
         var revisions = 0
         var revisedAt: Date?
         var revisedRanges: [Range<Int>] = []
+        /// Two-way captions: spoken in the "Translate to" language and translated into the "I speak" one. The caption
+        /// lines show it swapped (`displayedParagraph`), so each line keeps to one language.
+        var isReverse = false
+
+        /// Original and translation trade places; the text shows without fade-in or revision highlights.
+        var swapped: Sentence {
+            var s = self
+            s.source = committed + ghost
+            s.committed = source
+            s.ghost = ""
+            s.committedGrewAt = .distantPast
+            s.committedLengthBefore = 0
+            s.revisedAt = nil
+            s.revisedRanges = []
+            return s
+        }
     }
 
     enum Status: Equatable {
@@ -127,6 +143,14 @@ final class CaptionStore {
 
     var paragraph: ArraySlice<Sentence> { sentences[min(paragraphStart, sentences.count)...] }
 
+    /// The paragraph as the caption lines show it: two-way captions' reverse sentences swapped (`Sentence.isReverse`).
+    var displayedParagraph: ArraySlice<Sentence> {
+        guard paragraph.contains(where: \.isReverse) else { return paragraph }
+        var shown = sentences
+        for i in paragraph.indices where shown[i].isReverse { shown[i] = shown[i].swapped }
+        return shown[min(paragraphStart, shown.count)...]
+    }
+
     var hasVisibleText: Bool {
         paragraph.contains { !$0.committed.isEmpty || !$0.ghost.isEmpty || !$0.source.isEmpty } || !liveSource.isEmpty
     }
@@ -135,17 +159,18 @@ final class CaptionStore {
 
     /// The sentence being translated, created when it first appears.
     @discardableResult
-    func currentSentence(source: String) -> UUID {
+    func currentSentence(source: String, isReverse: Bool = false) -> UUID {
         if isDemo { clear() }
         if let last = sentences.last, !last.isFinished {
-            if last.source != source {
+            if last.source != source || last.isReverse != isReverse {
                 sentences[sentences.count - 1].source = source
+                sentences[sentences.count - 1].isReverse = isReverse
                 touch()
             }
             return last.id
         }
         if pendingBreak { breakParagraph() }
-        sentences.append(Sentence(source: source, startedAt: Date()))
+        sentences.append(Sentence(source: source, startedAt: Date(), isReverse: isReverse))
         trimHistory()
         touch()
         return sentences[sentences.count - 1].id
@@ -205,9 +230,9 @@ final class CaptionStore {
     }
 
     /// The id of the sentence about to be finished (the one in progress).
-    func sentence(forFinishing source: String) -> UUID? {
+    func sentence(forFinishing source: String, isReverse: Bool = false) -> UUID? {
         if let last = sentences.last, !last.isFinished { return last.id }
-        return currentSentence(source: source)
+        return currentSentence(source: source, isReverse: isReverse)
     }
 
     /// A second-pass revision may only touch a sentence the reader can still see near the end.
@@ -338,8 +363,9 @@ final class CaptionStore {
     // MARK: Demo
 
     /// Sample captions, standing in for the session's on screen until they're cleared or speech goes on; the
-    /// session itself (transcript, export) is kept.
-    func showDemo(targetLanguage: String, sourceLanguage: String = "en") {
+    /// session itself (transcript, export) is kept. `twoWay`: the second sentence is spoken in the "Translate to"
+    /// language, so both caption lines show what two-way captions look like.
+    func showDemo(targetLanguage: String, sourceLanguage: String = "en", twoWay: Bool = false) {
         if !isDemo { hiddenByDemo = (sentences, pauses) }
         isDemo = true
         pauses = []
@@ -353,6 +379,12 @@ final class CaptionStore {
         var second = Sentence(source: samples.source2, startedAt: Date())
         second.committed = samples.target2Committed
         second.ghost = samples.target2Ghost
+        if twoWay {
+            let reverse = DemoText.sample(for: Locale(identifier: sourceLanguage).language.languageCode?.identifier ?? sourceLanguage)
+            second = Sentence(source: samples.target2Committed + samples.target2Ghost, startedAt: Date(), isReverse: true)
+            second.committed = reverse.target2Committed
+            second.ghost = reverse.target2Ghost
+        }
         sentences = [first, second]
         paragraphStart = 0
         touch()

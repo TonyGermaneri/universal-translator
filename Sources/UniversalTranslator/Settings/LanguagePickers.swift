@@ -112,6 +112,8 @@ struct LanguagePickers: View {
                 }
             }
             #if os(macOS)
+            Toggle("Two-way captions", isOn: $store.settings.twoWay)
+            Note(TwoWayPair.note(for: store.settings))
             ReadingAidPickers(store: store)
             if !ReadingAidPickers.languages(store.settings).isEmpty { Note(ReadingAidPickers.note) }
             #endif
