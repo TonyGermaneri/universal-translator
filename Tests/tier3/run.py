@@ -10,6 +10,7 @@ checks behind the macOS 15 port and the Dock icon.
                    (moves the mouse pointer, and puts it back)
   model_import     hand-downloaded models (copies of the real ones) are checked and installed; a corrupt one isn't
   diagnostics      listening diagnostics: a file of the app's decisions (turn ends, restarts, input level), no words
+  sloppy_scoring   evaluate.py --sloppy's messy meeting and its per-layer scoring (no app)
   mixed_scoring    evaluate.py --mixed's scoring of two-way speech on a made-up log (no app)
   two_way          two-way captions (the setting, Japanese and Korean ⇄ English): the languages alternating, each part
                    heard in its own language, each language's sentences captioned in the other (limits in TWO_WAY)
@@ -531,6 +532,42 @@ def test_two_way(work, args):
                                      f"(limit {lag_limit / 1000:.1f} s)"
             results.append(f"{lang} → {into} {n} sentences chrF {score:.1f} lag {lag / 1000:.1f} s")
     return "; ".join(results)
+
+
+def test_sloppy_scoring(work, args):
+    """evaluate.py --sloppy's meeting (no app): the technical passages alternate English and Japanese, one English part is
+    quieter, the Japanese side conversation runs under all of it and comes forward once, asides land on the Japanese
+    parts; and the layers are scored separately (background speech heard isn't counted against the foreground)."""
+    e = evaluate
+    for name in e.SLOPPY_PASSAGES:
+        script = e.sloppy_script(name)
+        if {l for l, _, _ in script} != {"en", "ja"} or [l for l, _, _ in script][::2] != [e.SLOPPY_PASSAGES[name][0]] * (len(script) // 2):
+            raise AssertionError(f"{name}: not alternating from {e.SLOPPY_PASSAGES[name][0]}")
+    audio, timed = e.build_sloppy_audio("kvm-questions", work)
+    fg, bg, asides = timed["foreground"], timed["background"], timed["aside"]
+    if [p[4] for p in fg if p[0] == "en"][1] != e.SLOPPY_QUIET_DB or sum(p[4] < 0 for p in fg) != 1:
+        raise AssertionError(f"not exactly the second English part quieter: {[p[4] for p in fg]}")
+    end = fg[-1][3]
+    if bg[0][2] > 2 or bg[-1][3] < end - 6 or {p[4] for p in bg} != {e.SLOPPY_BACKGROUND_DB, e.SLOPPY_FORWARD_DB}:
+        raise AssertionError(f"the side conversation doesn't run under the whole meeting, once forward: {bg}")
+    japanese = [p for p in fg if p[0] == "ja"]
+    if len(asides) != len(japanese) or any(not (j[2] < a[2] < j[3]) for a, j in zip(asides, japanese)):
+        raise AssertionError("asides don't start over the Japanese parts")
+    with open(audio, "rb") as f:
+        if f.read(4) != b"RIFF":
+            raise AssertionError("no WAV written")
+    # Made-up result: the foreground heard exactly, plus background Japanese mixed into one turn.
+    turns = [{"start": p[2] - 0.1, "end": p[3] + 0.1, "tag": "", "text": p[1] + (bg[0][1] if i == 1 else "")}
+             for i, p in enumerate(fg)]
+    r = {"langs": turns, "sentences": [], "turns": [(500, "model")] * len(fg), "restarts": len(fg)}
+    s = e.sloppy_scores("kvm-questions", timed, r)
+    if s["recall"]["foreground ja"] < 0.99 or s["recall"]["foreground en"] < 0.99 or s["recall"]["background ja"] > 0.5:
+        raise AssertionError(f"layer recall {s['recall']}")
+    if s["counts"] != {"turn ends": len(fg), "restarts": len(fg), "sentences": 0}:
+        raise AssertionError(f"counts {s['counts']}")
+    if e.parse("[  2.00] NEMOTRON reset\n[  3.00] NEMOTRON resetting\n")["restarts"] != 1:
+        raise AssertionError("restart lines miscounted")
+    return f"{len(fg)} foreground parts, {len(bg)} background lines, {len(asides)} asides; layers scored apart"
 
 
 def test_stall_capture(work, args):
@@ -1142,7 +1179,7 @@ TESTS = [("first_run_gate", test_first_run_gate), ("dock", test_dock), ("overlay
          ("overlay_grip", test_overlay_grip), ("reading_aid", test_reading_aid),
          ("reading_aid_settings", test_reading_aid_settings), ("translation_settings", test_translation_settings),
          ("model_import", test_model_import),
-         ("mixed_scoring", test_mixed_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript), ("diagnostics", test_diagnostics),
+         ("mixed_scoring", test_mixed_scoring), ("sloppy_scoring", test_sloppy_scoring), ("stall_capture", test_stall_capture), ("transcript", test_transcript), ("diagnostics", test_diagnostics),
          ("engine_llamacpp", test_engine_llamacpp),
          ("engine_mlx", test_engine_mlx), ("to_english_llamacpp", test_to_english_llamacpp),
          ("to_english_mlx", test_to_english_mlx), ("two_way", test_two_way), ("second_pass", test_second_pass),

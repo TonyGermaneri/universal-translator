@@ -36,6 +36,13 @@ With Chinese or Korean speech (or English captioned in them) the other language 
 many sentences were captioned in the other language, their chrF against the other language's passage text and the
 first-caption lag.
 
+--sloppy plays a messy meeting made on purpose: by default two technical passages (Windows guests on Debian KVM
+hosts: UEFI and swtpm, VirtIO SCSI and the virtio-win drivers, VFIO passthrough; then the Japanese side's questions),
+English and Japanese alternating as with --mixed, one English part 14 dB quieter, two Japanese voices chatting 18 dB
+under it throughout (once coming forward to -6 dB), and English asides over the Japanese parts. It reports --mixed's
+results for the foreground, how much of each layer was recognized, and how many turns ended and how often recognition
+restarted. Run it with and without --two-way to compare.
+
 --script-only LLM_BENCH skips the app and the speech: it translates the scripts sentence by sentence and scores them,
 which separates the translation model's share of chrF from recognition and streaming.
 
@@ -286,7 +293,7 @@ def parse(log):
                 s["revisedAfterMs"] = int((float(t) - s["at"]) * 1000)
                 break
     return {"live": live, "sentences": sentences, "revised": accepted, "reviewed": evaluated, "turns": turns,
-            "langs": langs}
+            "langs": langs, "restarts": len(re.findall(r"\] NEMOTRON reset$", log, re.M))}
 
 
 ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
@@ -640,6 +647,220 @@ def run_mixed(args):
     subprocess.run(["defaults", "delete", SUITE], capture_output=True)
 
 
+# --sloppy: a messy meeting made on purpose. The foreground is --mixed's interpreter-style English and Japanese (one
+# English part quieter, as a soft-spoken engineer); under it two Japanese voices chat to each other throughout, once
+# coming forward; and an American asks what's being said over the Japanese parts (a parallel conversation in the
+# other language). The foreground is what the captions should carry; how much of the background and the asides got
+# in is reported beside it, not as errors.
+SLOPPY_QUIET_DB = -14         # the quiet English speaker's part (the second English part of a passage)
+SLOPPY_BACKGROUND_DB = -18    # Japanese side conversation
+SLOPPY_FORWARD_DB = -6        # ... while it comes forward (its lines starting 40-55 % into the passage)
+SLOPPY_ASIDE_DB = -9          # English asides over the Japanese parts
+SLOPPY_VOICES = {"background": ["Eddy (Japanese (Japan))", "Flo (Japanese (Japan))"], "aside": "Reed (English (US))"}
+SLOPPY_ASIDES = ["What are they saying?", "Did he say VirtIO or VFIO?", "Ask them if that's Windows 11 or Server.",
+                 "Hang on, let him finish.", "I think they're asking about activation.", "Is that a yes or a no?"]
+
+
+def say_samples(text, voice, path, rate=22050):
+    """`text` spoken by `voice` as 16-bit mono samples at `rate`."""
+    import array
+    import wave
+    subprocess.run(["say", "-v", voice, "-r", "175", "--file-format=WAVE", f"--data-format=LEI16@{rate}", "-o", path,
+                    text], check=True)
+    with wave.open(path) as w:
+        assert w.getframerate() == rate and w.getnchannels() == 1 and w.getsampwidth() == 2, path
+        samples = array.array("h")
+        samples.frombytes(w.readframes(w.getnframes()))
+    return samples
+
+
+def mix(layers, length):
+    """Sums [(samples, start sample, gain dB)] into `length` samples, scaled down if it would clip."""
+    import array
+    out = array.array("d", bytes(8 * length))
+    for samples, start, gain in layers:
+        g = 10 ** (gain / 20)
+        for i, s in enumerate(samples[: max(0, length - start)]):
+            out[start + i] += s * g
+    peak = max(1.0, max(abs(x) for x in out) / 29000)
+    return array.array("h", (int(x / peak) for x in out))
+
+
+def build_sloppy_audio(name, workdir, other="ja-JP", rate=22050):
+    """One WAV of a sloppy meeting: (path, {"foreground"|"background"|"aside": [(language, text, start s, end s, dB)]})."""
+    import wave
+    code = other.split("-")[0]
+    script = sloppy_script(name, other)
+    layers, timed, t = [], {"foreground": [], "background": [], "aside": []}, 1.0
+    english_parts = 0
+    for i, (lang, text, pause) in enumerate(script):
+        voice = SOURCES["en-US"][0] if lang == "en" else SOURCES[other][0]
+        samples = say_samples(text, voice, os.path.join(workdir, f"{name}-fg{i}.wav"), rate)
+        gain = 0
+        if lang == "en":
+            english_parts += 1
+            gain = SLOPPY_QUIET_DB if english_parts == 2 else 0
+        layers.append((samples, int(t * rate), gain))
+        timed["foreground"].append((lang, text, t, t + len(samples) / rate, gain))
+        if lang == code and SLOPPY_ASIDE_DB > -90:   # an aside over the other language
+            aside = SLOPPY_ASIDES[len(timed["aside"]) % len(SLOPPY_ASIDES)]
+            a = say_samples(aside, SLOPPY_VOICES["aside"], os.path.join(workdir, f"{name}-aside{i}.wav"), rate)
+            layers.append((a, int((t + 0.6) * rate), SLOPPY_ASIDE_DB))
+            timed["aside"].append(("en", aside, t + 0.6, t + 0.6 + len(a) / rate, SLOPPY_ASIDE_DB))
+        t += len(samples) / rate + pause
+    end = t
+    # The side conversation: the other passages' sentences, two voices taking turns, from 1.5 s to the end.
+    lines = [s for n in MIXED_FIRST if n != name
+             for s in re.split(r"(?<=[。？！])", strip_markup(SOURCES[other][1][n])) if s.strip()]
+    b, k = 1.5, 0
+    while b < end and lines and SLOPPY_BACKGROUND_DB > -90:
+        text = lines[k % len(lines)]
+        voice = SLOPPY_VOICES["background"][k % 2]
+        samples = say_samples(text, voice, os.path.join(workdir, f"{name}-bg{k}.wav"), rate)
+        gain = SLOPPY_FORWARD_DB if 0.40 * end <= b <= 0.55 * end else SLOPPY_BACKGROUND_DB
+        layers.append((samples, int(b * rate), gain))
+        timed["background"].append((code, text, b, b + len(samples) / rate, gain))
+        b += len(samples) / rate + 0.4
+        k += 1
+    length = int((end + 2.5) * rate)
+    audio = os.path.join(workdir, f"{name}.wav")
+    with wave.open(audio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(mix(layers, length).tobytes())
+    return audio, timed
+
+
+def recall(reference, hypothesis):
+    """Share of `reference`'s items (characters or words) found, in order, in `hypothesis`."""
+    import difflib
+    if not reference:
+        return float("nan")
+    matcher = difflib.SequenceMatcher(None, reference, hypothesis, autojunk=False)
+    return sum(m.size for m in matcher.get_matching_blocks()) / len(reference)
+
+
+def sloppy_scores(name, timed, r, other="ja-JP"):
+    """A sloppy passage's results: --mixed's for the foreground (language per part, two-way directions), how much of
+    each layer was recognized (characters for the other language, words for English), and how often the app ended a
+    turn and restarted recognition."""
+    code = other.split("-")[0]
+    fg = [tuple(x[:4]) for x in timed["foreground"]]
+    out = mixed_scores(name, fg, r, other)
+    heard_other, heard_en = zip(*(split_by_script(t["text"]) for t in r["langs"])) if r["langs"] else ((), ())
+    hyp_other = normalize_chars(other, "".join(heard_other))
+    hyp_en = normalize_words(" ".join(heard_en))
+
+    def layer(parts, lang):
+        # The reference split as the recognized text is: a Japanese line's Latin product names (CPU, macvtap) count
+        # with English words, not against its kana and kanji.
+        text = (" " if lang == "en" else "").join(t for l, t, *_ in parts if l == lang)
+        own, latin = split_by_script(text)
+        return recall(normalize_words(latin), hyp_en) if lang == "en" else recall(normalize_chars(other, own), hyp_other)
+    quiet = [p for p in timed["foreground"] if p[4] < 0]
+    out["recall"] = {"foreground en": layer([p for p in timed["foreground"] if p[4] == 0], "en"),
+                     "quiet en": layer(quiet, "en"),
+                     f"foreground {code}": layer(timed["foreground"], code),
+                     f"background {code}": layer(timed["background"], code),
+                     "asides en": layer(timed["aside"], "en")}
+    out["counts"] = {"turn ends": len(r["turns"]), "restarts": r["restarts"],
+                     "sentences": len(r["sentences"])}
+    return out
+
+
+def run_sloppy(args):
+    global SLOPPY_QUIET_DB, SLOPPY_BACKGROUND_DB, SLOPPY_FORWARD_DB, SLOPPY_ASIDE_DB
+    for name in ("quiet", "background", "forward", "aside"):
+        value = getattr(args, f"{name}_db")
+        if value is not None:
+            globals()[f"SLOPPY_{name.upper()}_DB"] = value
+    other = mixed_other(args)
+    code = other.split("-")[0]
+    names = args.passage or list(SLOPPY_PASSAGES)
+    print(f"sloppy: en + {other} two-way={args.two_way} source={args.source} target={args.target} live={args.live} "
+          f"revision={args.revision} (quiet {SLOPPY_QUIET_DB} dB, background {SLOPPY_BACKGROUND_DB} dB, forward "
+          f"{SLOPPY_FORWARD_DB} dB, asides {SLOPPY_ASIDE_DB} dB)")
+    totals, sums, counts = collections.Counter(), collections.defaultdict(list), collections.Counter()
+    with tempfile.TemporaryDirectory() as workdir:
+        for name in names:
+            audio, timed = build_sloppy_audio(name, workdir, other)
+            if args.keep_logs:
+                os.makedirs(args.keep_logs, exist_ok=True)
+                with open(os.path.join(args.keep_logs, f"{name}.timed.json"), "w", encoding="utf-8") as f:
+                    json.dump(timed, f, ensure_ascii=False)
+            r = run_passage(name, None, args, workdir, audio=audio)
+            scores = sloppy_scores(name, timed, r, other)
+            print(f"\n{name}: {len(timed['foreground'])} foreground parts, {len(timed['background'])} background lines, "
+                  f"{len(timed['aside'])} asides; " + ", ".join(f"{v} {k}" for k, v in scores["counts"].items()))
+            print("\n".join(scores["lines"]))
+            print("  recognized: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["recall"].items() if v == v))
+            totals.update(scores["totals"])
+            counts.update(scores["counts"])
+            for k, v in scores["recall"].items():
+                sums[k].append(v)
+            for lang, d in scores["directions"].items():
+                if args.two_way and d["sentences"]:
+                    print(f"  {lang} → {code if lang == 'en' else 'en'}: {d['sentences']} sentences, {d['wrong']} in the "
+                          f"wrong language" + (f", chrF {chrf(d['reference'], d['captions']):.1f}" if d["reference"] else ""))
+    print(f"\noverall: language by script {totals['script_ok']}/{totals['parts']} foreground parts; "
+          + ", ".join(f"{v} {k}" for k, v in counts.items()))
+    present = {k: [x for x in v if x == x] for k, v in sums.items()}   # NaN: a layer left out
+    print("overall recognized: " + ", ".join(f"{k} {sum(v) / len(v):.0%}" for k, v in present.items() if v))
+    subprocess.run(["defaults", "delete", SUITE], capture_output=True)
+
+
+# The sloppy meeting's own passages: technical talk as in the meetings it stands in for, Windows guests on Debian KVM
+# hosts. Japanese written as Japanese engineers write it (product names and acronyms in Latin letters, some
+# three-word English names inside a Japanese sentence). Each segment is the other language's translation.
+SLOPPY_PASSAGES = {
+    "kvm": ("en",
+            "Okay, let's walk through how we bring the Windows images up on the Debian hosts. Everything runs on KVM "
+            "with QEMU, and we manage it through libvirt. [[slnc 1200]] First, the firmware. Windows 11 needs UEFI with "
+            "Secure Boot, so each guest boots from OVMF, and we give it a virtual TPM 2.0 through swtpm. [[slnc 1200]] "
+            "The disks are qcow2 files on the host, attached through a VirtIO SCSI controller. Windows doesn't ship "
+            "those drivers, so we attach the virtio-win ISO during setup and load the storage driver from it. "
+            "[[slnc 1200]] After the install we add the network driver, the balloon driver and the QEMU guest agent, "
+            "then turn on the Hyper-V enlightenments so Windows knows it's virtualized. [[slnc 1200]] For the GPU "
+            "workloads we use VFIO passthrough. The IOMMU has to be enabled in the BIOS and on the kernel command line, "
+            "and the card is bound to vfio-pci before libvirt starts the guest. [[slnc 1200]] Finally we run sysprep, "
+            "shut the guest down, and keep that disk as the golden image. New machines are clones of it, created with "
+            "virt-install from our Ansible playbook.",
+            "では、DebianホストでWindowsイメージをどう立ち上げるか説明します。すべてKVMとQEMUで動いていて、管理はlibvirtで"
+            "行っています。 [[slnc 1200]] まずファームウェアです。Windows 11にはセキュアブート付きのUEFIが必要なので、各ゲストは"
+            "OVMFから起動し、swtpmで仮想TPM 2.0を渡しています。 [[slnc 1200]] ディスクはホスト上のqcow2ファイルで、VirtIO SCSI"
+            "コントローラ経由で接続します。Windowsにはそのドライバが入っていないので、セットアップ中にvirtio-winのISOを接続して、"
+            "そこからストレージドライバを読み込みます。 [[slnc 1200]] インストール後にネットワークドライバ、バルーンドライバ、"
+            "QEMUゲストエージェントを追加し、Hyper-Vのエンライトメントを有効にして、Windowsに仮想化されていることを認識させます。 "
+            "[[slnc 1200]] GPUを使う処理にはVFIOパススルーを使います。IOMMUをBIOSとカーネルのコマンドラインの両方で有効にし、"
+            "libvirtがゲストを起動する前にカードをvfio-pciにバインドしておきます。 [[slnc 1200]] 最後にsysprepを実行してゲストを"
+            "シャットダウンし、そのディスクをゴールデンイメージとして保存します。新しいマシンはそのクローンで、Ansibleの"
+            "プレイブックからvirt-installで作成します。"),
+    "kvm-questions": ("ja",
+            "I have a question. Do you use live migration, and what is the shared storage? [[slnc 1200]] Have you set up "
+            "CPU pinning and hugepages? We're worried about latency. [[slnc 1200]] How do you handle Windows activation? "
+            "Do you have a KMS server? [[slnc 1200]] Is the network a bridge or macvtap? Where do you split the VLANs?",
+            "質問があります。ライブマイグレーションは使っていますか？共有ストレージは何ですか？ [[slnc 1200]] CPUのピン留めと"
+            "ヒュージページは設定していますか？レイテンシが気になります。 [[slnc 1200]] Windowsのライセンス認証はどうしていますか？"
+            "KMSサーバーはありますか？ [[slnc 1200]] ネットワークはブリッジですか、それともmacvtapですか？VLANはどこで分けていますか？"),
+}
+
+
+def sloppy_script(name, other="ja-JP"):
+    """[(language, text, pause after)] for a sloppy passage: its own technical ones, or any --mixed passage."""
+    if name not in SLOPPY_PASSAGES:
+        return mixed_script(name, other)
+    assert other.startswith("ja"), "the technical sloppy passages are English and Japanese only"
+    first, english, japanese = SLOPPY_PASSAGES[name]
+    texts = {"en": segments(english), "ja": segments(japanese)}
+    second = "ja" if first == "en" else "en"
+    assert len(texts["en"]) == len(texts["ja"]), name
+    out = []
+    for (a, pause), (b, _) in zip(texts[first], texts[second]):
+        out += [(first, a, SWITCH_PAUSE), (second, b, max(pause, SWITCH_PAUSE))]
+    return out
+
+
 MODELS = os.path.expanduser("~/Library/Application Support/Universal Translator/Models")
 LANGUAGE_NAMES = {"en": "English", "ja": "Japanese", "zh": "Chinese", "ko": "Korean"}
 
@@ -684,7 +905,8 @@ def main():
     p.add_argument("--lmstudio-model", default="")
     p.add_argument("--lmstudio-template", default="automatic")
     p.add_argument("--turn", choices=["on", "off"], default="on")
-    p.add_argument("--passage", choices=sorted(PASSAGES) + ["short"], action="append", help="\"short\": --mixed only")
+    p.add_argument("--passage", choices=sorted(PASSAGES) + ["short"] + sorted(SLOPPY_PASSAGES), action="append",
+                   help="\"short\": --mixed only; " + ", ".join(SLOPPY_PASSAGES) + ": --sloppy only (its default)")
     p.add_argument("--tail", type=float, default=5.0, help="seconds to keep running after the audio ends")
     p.add_argument("--keep-logs", metavar="DIR", help="copy each passage's debug log here")
     p.add_argument("--script-only", metavar="LLM_BENCH", help="no app, no speech: translate the scripts with this "
@@ -697,6 +919,11 @@ def main():
                    "or the caption language for English speech) alternating in one file (see above)")
     p.add_argument("--offer", metavar="CODES", help="two-way pairs the app doesn't offer yet, to measure them "
                    "(UT_TWO_WAY_LANGUAGES, e.g. zh,ko)")
+    p.add_argument("--sloppy", action="store_true", help="a messy meeting made on purpose (see above): --mixed's "
+                   "English and Japanese with a quiet speaker, a Japanese side conversation and English asides")
+    for layer, what in (("quiet", "the quiet English part"), ("background", "the Japanese side conversation"),
+                        ("forward", "the side conversation while it comes forward"), ("aside", "the English asides")):
+        p.add_argument(f"--{layer}-db", type=float, help=f"--sloppy: level of {what} in dB (-99 leaves it out)")
     p.add_argument("--two-way", action="store_true", help="two-way captions (the app's setting): with --mixed, also "
                    "scores each spoken language's captions in the other")
     p.add_argument("--script-model", metavar="PATH", help="with --script-only: this model instead of Hy-MT2 1.8B "
@@ -709,6 +936,8 @@ def main():
     if not os.path.exists(APP):
         sys.exit("Build the app first: scripts/build-app.sh")
     subprocess.run(["pkill", "-x", "UniversalTranslator"], capture_output=True)
+    if args.sloppy:
+        return run_sloppy(args)
     if args.mixed:
         return run_mixed(args)
     names = args.passage or list(PASSAGES)
