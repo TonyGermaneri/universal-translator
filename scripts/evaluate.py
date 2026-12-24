@@ -732,6 +732,20 @@ def build_sloppy_audio(name, workdir, other="ja-JP", rate=22050):
     return audio, timed
 
 
+def invented(references, hypothesis):
+    """Share of `hypothesis`'s items that match none of `references` (each in order): text the recognizer made up, or
+    took from speech that isn't in the meeting."""
+    import difflib
+    if not hypothesis:
+        return float("nan")
+    found = set()
+    for reference in references:
+        matcher = difflib.SequenceMatcher(None, reference, hypothesis, autojunk=False)
+        for m in matcher.get_matching_blocks():
+            found.update(range(m.b, m.b + m.size))
+    return 1 - len(found) / len(hypothesis)
+
+
 def recall(reference, hypothesis):
     """Share of `reference`'s items (characters or words) found, in order, in `hypothesis`."""
     import difflib
@@ -758,6 +772,11 @@ def sloppy_scores(name, timed, r, other="ja-JP"):
         text = (" " if lang == "en" else "").join(t for l, t, *_ in parts if l == lang)
         own, latin = split_by_script(text)
         return recall(normalize_words(latin), hyp_en) if lang == "en" else recall(normalize_chars(other, own), hyp_other)
+    def refs(lang):
+        own = lambda t: split_by_script(t)[1 if lang == "en" else 0]
+        layers = [" ".join(own(t) for l, t, *_ in timed[k] if l == lang) for k in ("foreground", "background", "aside")]
+        return [normalize_words(x) if lang == "en" else normalize_chars(other, x) for x in layers if x]
+    out["invented"] = {code: invented(refs(code), hyp_other), "en": invented(refs("en"), hyp_en)}
     quiet = [p for p in timed["foreground"] if p[4] < 0]
     out["recall"] = {"foreground en": layer([p for p in timed["foreground"] if p[4] == 0], "en"),
                      "quiet en": layer(quiet, "en"),
@@ -794,7 +813,8 @@ def run_sloppy(args):
             print(f"\n{name}: {len(timed['foreground'])} foreground parts, {len(timed['background'])} background lines, "
                   f"{len(timed['aside'])} asides; " + ", ".join(f"{v} {k}" for k, v in scores["counts"].items()))
             print("\n".join(scores["lines"]))
-            print("  recognized: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["recall"].items() if v == v))
+            print("  recognized: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["recall"].items() if v == v)
+                  + " | made up: " + ", ".join(f"{k} {v:.0%}" for k, v in scores["invented"].items() if v == v))
             totals.update(scores["totals"])
             counts.update(scores["counts"])
             for k, v in scores["recall"].items():
@@ -936,17 +956,18 @@ def run_whisper(args):
                     if args.verbose:
                         print(f"  [{label[:20]}] {t['start']:.1f}-{t['end']:.1f} {t['text'][:60]!r} → {text[:80]!r}")
                 s = sloppy_scores(name, timed, dict(r, langs=langs), other)
-                for k, v in s["recall"].items():
+                for k, v in list(s["recall"].items()) + [(f"made up {k}", v) for k, v in s["invented"].items()]:
                     if v == v:
                         sums[label][k].append(v)
-                print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s["recall"].items() if v == v))
+                print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s["recall"].items() if v == v)
+                      + " | made up " + ", ".join(f"{k} {v:.0%}" for k, v in s["invented"].items() if v == v))
             # The whole recording, once in each language, each language's text taken from its own run.
             ja, _ = whisper_text(model, wav16, other.split("-")[0])
             en, _ = whisper_text(model, wav16, "en")
             whole = [{"start": 0, "end": timed["foreground"][-1][3] + 2, "tag": "", "text": split_by_script(ja)[0] + " " + split_by_script(en)[1]}]
             s = sloppy_scores(name, timed, dict(r, langs=whole), other)
             label = "Whisper whole meeting (after the fact)"
-            for k, v in s["recall"].items():
+            for k, v in list(s["recall"].items()) + [(f"made up {k}", v) for k, v in s["invented"].items()]:
                 if v == v:
                     sums[label][k].append(v)
             print(f"  {label}: " + ", ".join(f"{k} {v:.0%}" for k, v in s["recall"].items() if v == v))
