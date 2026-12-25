@@ -21,6 +21,8 @@ final class TranslatorController {
     var onStateChange: (() -> Void)?
     /// The session's transcript file, when saving it is on.
     let transcript = TranscriptAutosave()
+    /// The session's diagnostics file and caption badge, when listening diagnostics are on.
+    private(set) lazy var diagnostics = DiagnosticsRecorder(captions: captions)
     /// Frees the translation models a while after listening stops (see ModelRelease.swift).
     private var idleRelease: IdleRelease!
     private var pressure: MemoryPressureMonitor?
@@ -134,7 +136,8 @@ final class TranslatorController {
         let recognizer = makeRecognizer()
         DebugLog.write("RECOGNIZER \(recognizer.name)")
         let engine = SpeechPipeline(settings: settings, captions: captions, translation: captioning,
-                                    recognizer: recognizer, microphoneMuted: speech.microphoneMuted)
+                                    recognizer: recognizer, microphoneMuted: speech.microphoneMuted,
+                                    diagnostics: diagnostics)
         self.engine = engine
         try await engine.start()
         log.info("Listening")
@@ -207,7 +210,9 @@ final class TranslatorController {
             // Finish any old session after its final captions have drained, including a quick stop and restart.
             if beginsNewSession || !isListening {
                 transcript.end()
+                diagnostics.end()
                 if isListening { beginTranscript(settings.settings) }
+                if isListening, settings.settings.diagnostics { diagnostics.begin(mode: DiagnosticsRecorder.mode(settings.settings)) }
                 beginsNewSession = false
             }
             if isListening {
@@ -222,6 +227,7 @@ final class TranslatorController {
                     await closeEngine()
                     guard !Task.isCancelled else { return }
                     transcript.end()
+                    diagnostics.end()
                     isListening = false
                     isPaused = false
                     idleRelease.listeningStopped()
@@ -246,6 +252,9 @@ final class TranslatorController {
         guard isListening else { return }
         if !beginsNewSession, old.saveTranscript != new.saveTranscript {
             if new.saveTranscript { beginTranscript(new) } else { transcript.end() }
+        }
+        if !beginsNewSession, old.diagnostics != new.diagnostics {
+            if new.diagnostics { diagnostics.begin(mode: DiagnosticsRecorder.mode(new)) } else { diagnostics.end() }
         }
         let needsRestart = old.sourceLocale != new.sourceLocale
             || old.recognizer != new.recognizer

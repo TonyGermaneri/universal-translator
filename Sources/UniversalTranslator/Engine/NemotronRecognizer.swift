@@ -18,6 +18,8 @@ final class NemotronRecognizer: SpeechRecognizer {
     let finalizesTurns = true
     var onResult: ((RecognizerResult) -> Void)?
     var onError: ((Error) -> Void)?
+    /// Called when the stream restarts, losing what it heard so far: "after every turn" (two-way) or "long pause".
+    var onRestart: ((String) -> Void)?
 
     private enum Item {
         case audio([Float])
@@ -66,6 +68,10 @@ final class NemotronRecognizer: SpeechRecognizer {
         var defersTurnEnds: Bool
         var resetsEveryTurn: Bool
         var writesTraditional: Bool
+        /// Two-way: a turn whose words change language is split there, and the rest decoded again on a fresh stream
+        /// (`languageCut`); the locale its words are split in (the pair's other language, for its spaceless text).
+        var splitsAtLanguageChange = false
+        var wordLocale: String? = nil
     }
 
     /// One language: the speech locale's model and prompt (or the test hooks'). Two-way: the multilingual model on
@@ -77,7 +83,8 @@ final class NemotronRecognizer: SpeechRecognizer {
                                   resetsEveryTurn reset: Bool = resetsEveryTurn) -> Setup {
         if let twoWay {
             return Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false, resetsEveryTurn: true,
-                         writesTraditional: writesTraditional(twoWay.otherLocale))
+                         writesTraditional: writesTraditional(twoWay.otherLocale), splitsAtLanguageChange: true,
+                         wordLocale: twoWay.otherLocale)
         }
         return Setup(model: .nemotron(for: locale, promptOverride: promptOverride),
                      prompt: promptOverride ?? modelLanguage(locale), defersTurnEnds: defersTurnEnds(locale) && !reset,
@@ -125,11 +132,15 @@ final class NemotronRecognizer: SpeechRecognizer {
         let fail: @Sendable (Error) -> Void = { [weak self] error in
             Task { @MainActor in self?.onError?(error) }
         }
+        let restarted: @Sendable (String) -> Void = { [weak self] reason in
+            Task { @MainActor in self?.onRestart?(reason) }
+        }
         DebugLog.write("NEMOTRON prompt \(setup.prompt) reset=\(setup.resetsEveryTurn) defer=\(setup.defersTurnEnds)")
         worker = Task.detached(priority: .userInitiated) {
-            await Self.run(manager: manager, items: stream, locale: identifier, deferTurnEnds: setup.defersTurnEnds,
-                           resetsEveryTurn: setup.resetsEveryTurn, traditional: setup.writesTraditional,
-                           emit: deliver, failed: fail)
+            await Self.run(manager: manager, items: stream, locale: setup.wordLocale ?? identifier,
+                           deferTurnEnds: setup.defersTurnEnds, resetsEveryTurn: setup.resetsEveryTurn,
+                           splitsAtLanguageChange: setup.splitsAtLanguageChange, traditional: setup.writesTraditional,
+                           emit: deliver, failed: fail, restarted: restarted)
         }
     }
 
@@ -168,8 +179,10 @@ final class NemotronRecognizer: SpeechRecognizer {
     /// token timings decide which characters were spoken before the turn ended (the speaker may already have
     /// resumed); otherwise the chunk is completed with silence at once.
     private nonisolated static func run(manager: StreamingNemotronMultilingualAsrManager, items: AsyncStream<Item>,
-                                        locale: String, deferTurnEnds: Bool, resetsEveryTurn: Bool, traditional: Bool, emit: @escaping @Sendable (RecognizerResult) -> Void,
-                                        failed: @escaping @Sendable (Error) -> Void) async {
+                                        locale: String, deferTurnEnds: Bool, resetsEveryTurn: Bool,
+                                        splitsAtLanguageChange: Bool = false, traditional: Bool, emit: @escaping @Sendable (RecognizerResult) -> Void,
+                                        failed: @escaping @Sendable (Error) -> Void,
+                                        restarted: @escaping @Sendable (String) -> Void = { _ in }) async {
         let chunkSamples = await manager.config.chunkSamples
         var fed = 0.0              // seconds of real audio received
         var turnStart = 0.0        // where the turn in progress began
@@ -180,6 +193,41 @@ final class NemotronRecognizer: SpeechRecognizer {
         var partial = ""
         var pendingEnd: (endOfSpeech: Double, since: Double, turn: Int)?
         var turnEnds = 0           // turn ends received, in the order `turnEnded` and `finish` sent them
+        var streamAudio: [Float] = []   // with `splitsAtLanguageChange`: the real audio since the last reset
+        var audioStart = 0.0            // `fed` where `streamAudio` begins
+
+        /// Two-way: the turn's words changed language. Its words before the change are a turn of their own; the stream
+        /// restarts and decodes the audio again from just before the change, so the new language gets a fresh stream
+        /// (carried on, it lost its first words: 「皆さん、おはようございます」 → 「およ」).
+        func splitAtLanguageChange() async throws {
+            let raw = String(await manager.getPartialTranscript().dropFirst(finalized))
+            let timings = await manager.getTokenTimings()
+            guard finalizedTokens <= timings.count,
+                  let pieces = Self.timedPieces(tokens: timings[finalizedTokens...].map { ($0.token, $0.startTime + streamStart) },
+                                                raw: raw, text: Self.turnText(raw), locale: locale),
+                  let cut = Self.languageCut(pieces) else { return }
+            let replayFrom = max(audioStart, Self.replayStart(pieces, cut: cut))
+            DebugLog.write(String(format: "NEMOTRON language change at %.2f, decoding again from %.2f | %@", cut.at, replayFrom,
+                                  pieces[..<cut.count].map(\.text).joined()))
+            // A turn of its own, logged as one (scripts/evaluate.py scores turns from these lines).
+            DebugLog.write("NEMOTRON lang " + Self.turnLanguageJSON(start: turnStart, end: replayFrom, tag: nil,
+                                                                    text: pieces[..<cut.count].map(\.text).joined()))
+            emit(RecognizerResult(pieces: pieces[..<cut.count].map { TimedPiece(text: Self.presented($0.text, traditional: traditional),
+                                                                               start: $0.start, end: $0.end) },
+                                  isFinal: true, start: turnStart, end: cut.at))
+            let replay = Array(streamAudio[min(streamAudio.count, Int((replayFrom - audioStart) * 16_000))...])
+            await manager.reset()
+            restarted("language change")
+            streamAudio = replay
+            audioStart = fed - Double(replay.count) / 16_000
+            streamStart = audioStart
+            turnStart = audioStart
+            finalized = 0
+            finalizedTokens = 0
+            partial = ""
+            _ = try await manager.process(samples: replay)
+            streamSamples = replay.count
+        }
 
         func finishTurn(endOfSpeech: Double?, since started: Double, timed: Bool) async {
             let all = await manager.getPartialTranscript()
@@ -204,7 +252,7 @@ final class NemotronRecognizer: SpeechRecognizer {
             partial = ""
         }
 
-        func resetStream() async throws {
+        func resetStream(_ reason: String) async throws {
             let all = try await manager.finish()
             let rest = Self.presented(Self.turnText(String(all.dropFirst(finalized))), traditional: traditional)
             if !rest.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -213,6 +261,9 @@ final class NemotronRecognizer: SpeechRecognizer {
             }
             await manager.reset()
             DebugLog.write("NEMOTRON reset")
+            streamAudio = []
+            audioStart = fed
+            restarted(reason)
             turnStart = fed
             streamStart = fed
             streamSamples = 0
@@ -229,6 +280,14 @@ final class NemotronRecognizer: SpeechRecognizer {
                     let chunksBefore = streamSamples / chunkSamples
                     fed += Double(samples.count) / 16_000
                     streamSamples += samples.count
+                    if splitsAtLanguageChange {
+                        streamAudio += samples
+                        if streamAudio.count > 60 * 16_000 {   // a minute without a reset: keep the last 30 s
+                            let drop = streamAudio.count - 30 * 16_000
+                            streamAudio.removeFirst(drop)
+                            audioStart += Double(drop) / 16_000
+                        }
+                    }
                     _ = try await manager.process(samples: samples)
                     if let end = pendingEnd, streamSamples / chunkSamples > chunksBefore {
                         pendingEnd = nil
@@ -238,7 +297,14 @@ final class NemotronRecognizer: SpeechRecognizer {
                                               traditional: traditional)
                     if text != partial {
                         partial = text
-                        emit(RecognizerResult(pieces: [TimedPiece(text: text, start: nil, end: nil)], isFinal: false,
+                        if splitsAtLanguageChange, pendingEnd == nil {
+                            let before = turnStart
+                            try await splitAtLanguageChange()
+                            if turnStart != before {   // split: what's heard so far after the change
+                                partial = Self.presented(Self.turnText(await manager.getPartialTranscript()), traditional: traditional)
+                            }
+                        }
+                        emit(RecognizerResult(pieces: [TimedPiece(text: partial, start: nil, end: nil)], isFinal: false,
                                               start: turnStart, end: fed - Double(streamSamples % chunkSamples) / 16_000))
                     }
                 case .endTurn(let endOfSpeech):
@@ -261,7 +327,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     let waiting = pendingEnd?.endOfSpeech
                     pendingEnd = nil
                     await finishTurn(endOfSpeech: endOfSpeech ?? waiting, since: started, timed: false)
-                    if resetsEveryTurn, endOfSpeech != nil { try await resetStream() }
+                    if resetsEveryTurn, endOfSpeech != nil { try await resetStream("after every turn") }
                 case .flushTurn(let turn):
                     guard let end = pendingEnd, end.turn == turn else { break }
                     pendingEnd = nil
@@ -273,7 +339,7 @@ final class NemotronRecognizer: SpeechRecognizer {
                     }
                     await finishTurn(endOfSpeech: end.endOfSpeech, since: end.since, timed: false)
                 case .reset:
-                    try await resetStream()
+                    try await resetStream("long pause")
                 }
             }
         } catch {
@@ -320,6 +386,27 @@ final class NemotronRecognizer: SpeechRecognizer {
             offset += count
         }
         return offset == times.count ? pieces : nil
+    }
+
+    /// Audio decoded again before a language change: the first word's token time comes a little after its sound.
+    nonisolated static let languageReplay = 0.4
+
+    /// Where decoding starts again after a language change: just after the old language's last word, so the new
+    /// language's first words are heard again too. The old stream had usually lost them (measured 2026-12-23, sloppy
+    /// meeting: restarting at the first word it did recognize brought none back, "First, the firmware. Windows 11
+    /// needs UEFI" → "With secure boot"). At the latest `languageReplay` before that first word.
+    nonisolated static func replayStart(_ pieces: [TimedPiece], cut: (count: Int, at: Double)) -> Double {
+        let lastOld = pieces[..<cut.count].last { $0.start != nil }?.start.map { $0 + 0.3 } ?? cut.at
+        return min(cut.at - languageReplay, lastOld)
+    }
+
+    /// Two-way: where a turn's words change language for good, and the time of the first word after the change, once
+    /// `minWordsAfter` words have come in the new language (a word or two may be English inside Japanese, or noise);
+    /// `TwoWayScript` decides each word's language. nil while the turn keeps to one language.
+    nonisolated static func languageCut(_ pieces: [TimedPiece], minWordsAfter: Int = 3) -> (count: Int, at: Double)? {
+        let cut = TwoWayScript.sameSidePrefix(pieces.map(\.text))
+        guard pieces.count - cut >= minWordsAfter, let at = pieces[cut].start else { return nil }
+        return (cut, at)
     }
 
     /// The `NEMOTRON lang` log line: a finished turn's place in the audio (seconds since listening started), the
