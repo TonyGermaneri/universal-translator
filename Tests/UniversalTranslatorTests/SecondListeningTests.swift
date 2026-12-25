@@ -229,13 +229,18 @@ private func token(_ text: String, _ start: Double, _ end: Double) -> Token {
         var items: [(text: String, id: UUID)] = []
     }
 
+    /// Waits up to `seconds` of real time (CI machines can be slow: a fixed 30 ms wait failed on one, 2026-12-24).
+    private static let patience = 10.0
+
     private func waitFor(_ condition: () -> Bool) async {
-        for _ in 0..<400 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+        let deadline = Date().addingTimeInterval(Self.patience)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
     /// Ticks as the pipeline does (every 50 ms here 5 ms), with no live translation running, until `condition`.
     private func ticking(_ pass: SecondListeningPass, until condition: () -> Bool) async {
-        for _ in 0..<400 where !condition() {
+        let deadline = Date().addingTimeInterval(Self.patience)
+        while !condition(), Date() < deadline {
             pass.pump(mayRun: true)
             try? await Task.sleep(for: .milliseconds(5))
         }
@@ -257,7 +262,7 @@ private func token(_ text: String, _ start: Double, _ end: Double) -> Token {
         #expect(delivered.items.isEmpty)
         pass.pump(mayRun: true)
         await waitFor { hearing.callCount == 1 }
-        try? await Task.sleep(for: .milliseconds(30))
+        await waitFor { !delivered.items.isEmpty }
         #expect(delivered.items.map(\.text) == ["Restart it after the firmware update."])
         // The turn's second sentence settles later and takes the rest, without hearing the turn again.
         var settled = Array(turn[3...])
