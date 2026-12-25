@@ -14,6 +14,9 @@ struct RecognizerResult {
     /// For a final result that closes a turn: where the speaker stopped (from `turnEnded(at:)`). Set by recognizers
     /// that don't time their words, whose word times are only estimates.
     var endOfSpeech: Double?
+    /// For a turn split off at a language change: where its own audio ends, the next turn's audio starting there
+    /// (`end` is the new language's first word, which the old stream heard late).
+    var audioEnd: Double?
     var text: String { pieces.map(\.text).joined() }
 }
 

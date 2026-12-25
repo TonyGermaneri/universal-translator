@@ -123,6 +123,19 @@ struct CaptionBox: View {
         .background { background }
         .overlay(alignment: .topLeading) { statusDot }
         .overlay(alignment: .topTrailing) { lagBadge }
+        .overlay(alignment: .bottomTrailing) { diagnosticBadge }
+    }
+
+    /// Listening diagnostics (Settings → General → Diagnostics): the app's last decision and the input level.
+    @ViewBuilder private var diagnosticBadge: some View {
+        if !captions.diagnostic.isEmpty {
+            Text(captions.diagnostic)
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Capsule().fill(Color.black.opacity(0.55)))
+                .padding(4)
+        }
     }
 
     // MARK: Runs

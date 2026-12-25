@@ -500,6 +500,9 @@ struct AppSettings: Codable, Equatable {
     /// Two-way captions (`TwoWayPair`): English speech is translated too, into the other language. Only with English
     /// and a language two-way offers; otherwise captions stay one-way.
     var twoWay = false
+    /// The second listening pass (`SecondListening`): Whisper re-hears each finished sentence in the pauses. Mac only,
+    /// off by default; needs its model downloaded.
+    var secondListening = false
     var includesCroatian: Bool {
         [sourceLocale, targetLanguage].contains { Locale.Language(identifier: $0).languageCode?.identifier == "hr" }
     }
@@ -514,6 +517,8 @@ struct AppSettings: Codable, Equatable {
     var menuBarOnly = false
     /// Each listening session's transcript is saved to a text file as it goes (`TranscriptAutosave`).
     var saveTranscript = false
+    /// Listening diagnostics (`DiagnosticsRecorder`): a badge on the captions and a file of the app's decisions, no words.
+    var diagnostics = false
     var timing = TimingSettings()
     var translation = TranslationSettings()
     var speech = SpeechOutputSettings()

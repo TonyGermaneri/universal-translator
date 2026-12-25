@@ -1,4 +1,5 @@
 import Foundation
+import TranslatorCore
 import Testing
 @testable import UniversalTranslator
 
@@ -78,15 +79,18 @@ import Testing
         }
         let english = try #require(TwoWayPair.of(source: "en-US", target: "ja"))
         #expect(setup("en-US", english) == Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false,
-                                                 resetsEveryTurn: true, writesTraditional: false))
+                                                 resetsEveryTurn: true, writesTraditional: false,
+                                                 splitsAtLanguageChange: true, wordLocale: "ja-JP"))
         let japanese = try #require(TwoWayPair.of(source: "ja-JP", target: "en"))
         #expect(setup("ja-JP", japanese) == Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false,
-                                                  resetsEveryTurn: true, writesTraditional: false))
+                                                  resetsEveryTurn: true, writesTraditional: false,
+                                                  splitsAtLanguageChange: true, wordLocale: "ja-JP"))
         let toTaiwan = try #require(TwoWayPair.of(source: "en-US", target: "zh-Hant", offered: ["zh"]))
         #expect(setup("en-US", toTaiwan).writesTraditional)
         let taiwan = try #require(TwoWayPair.of(source: "zh-TW", target: "en", offered: ["zh"]))
         #expect(setup("zh-TW", taiwan) == Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false,
-                                                resetsEveryTurn: true, writesTraditional: true))
+                                                resetsEveryTurn: true, writesTraditional: true,
+                                                splitsAtLanguageChange: true, wordLocale: "zh-TW"))
         // One language, as before two-way existed (and the measurement's test hooks).
         #expect(setup("ja-JP", nil) == Setup(model: .nemotronMultilingual, prompt: "ja-JP", defersTurnEnds: true,
                                              resetsEveryTurn: false, writesTraditional: false))
@@ -97,6 +101,38 @@ import Testing
         #expect(setup("ja-JP", nil, prompt: "auto", reset: true)
                 == Setup(model: .nemotronMultilingual, prompt: "auto", defersTurnEnds: false, resetsEveryTurn: true,
                          writesTraditional: false))
+    }
+
+    @Test func aTurnIsSplitOnceItsWordsChangeLanguage() throws {
+        func pieces(_ words: [(String, Double)]) -> [TimedPiece] { words.map { TimedPiece(text: $0.0, start: $0.1, end: $0.1 + 0.3) } }
+        let english: [(String, Double)] = [("So", 1.0), (" that's", 1.3), (" the", 1.6), (" plan.", 1.9)]
+        // Two Japanese words after English: maybe noise, not yet a change.
+        #expect(NemotronRecognizer.languageCut(pieces(english + [(" 次の", 3.1), ("会議", 3.4)])) == nil)
+        let cut = try #require(NemotronRecognizer.languageCut(pieces(english + [(" 次の", 3.1), ("会議", 3.4), ("は", 3.6)])))
+        #expect(cut.count == 4 && cut.at == 3.1)
+        // Decoding starts again after the last English word (its start + 0.3 s), not at the first Japanese word heard:
+        // the words between were the ones the old stream lost.
+        let words = pieces(english + [(" 次の", 3.1), ("会議", 3.4), ("は", 3.6)])
+        #expect(abs(NemotronRecognizer.replayStart(words, cut: cut) - 2.2) < 1e-9)
+        #expect(abs(NemotronRecognizer.replayStart(pieces([("So", 1.0), (" 次の", 1.1), ("会議", 1.2), ("は", 1.3)]), cut: (1, 1.1)) - 0.7) < 1e-9)
+        // The English turn split off keeps its words and times; its own audio ends where the replay starts, so the
+        // second listening pass doesn't hear the Japanese after it.
+        let split = NemotronRecognizer.splitOffTurn(words, cut: cut, start: 0.5, replayFrom: 2.2, traditional: false)
+        #expect(split.text == "So that's the plan." && split.isFinal && split.pieces.map(\.start) == [1.0, 1.3, 1.6, 1.9])
+        #expect(split.start == 0.5 && split.end == 3.1 && split.audioEnd == 2.2)
+        #expect(SecondListening.turnEnd(of: split) == 2.2)
+        #expect(SecondListening.turnEnd(of: RecognizerResult(pieces: [], isFinal: true, start: 0, end: 4)) == 4)
+        #expect(SecondListening.turnEnd(of: RecognizerResult(pieces: [], isFinal: true, start: 0, end: 4, audioEnd: 5)) == 4)
+        // One language, or a short English start that belongs to the Japanese ("Right. 次の…"): no split.
+        #expect(NemotronRecognizer.languageCut(pieces(english)) == nil)
+        #expect(NemotronRecognizer.languageCut(pieces([("Right.", 1.0), (" 次の", 1.4), ("会議", 1.7), ("は", 1.9)])) == nil)
+        // Japanese, then English: split too.
+        let back = try #require(NemotronRecognizer.languageCut(pieces([("はい", 1.0), ("、", 1.2), (" Let's", 2.0),
+                                                                       (" get", 2.2), (" started.", 2.4)])))
+        #expect(back.count == 2 && back.at == 2.0)
+        #expect(NemotronRecognizer.languageCut([TimedPiece(text: "So", start: 1, end: 1.2), TimedPiece(text: " that's", start: 1.3, end: 1.5),
+                                                TimedPiece(text: " it.", start: 1.6, end: 1.8), TimedPiece(text: " 次の", start: nil, end: nil),
+                                                TimedPiece(text: "会議", start: 3.4, end: 3.6), TimedPiece(text: "は", start: 3.6, end: 3.8)]) == nil)
     }
 
     @Test func twoWayCantStartWithoutItsSpeechModel() {

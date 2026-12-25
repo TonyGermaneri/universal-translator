@@ -163,6 +163,11 @@ struct GeneralSettings: View {
                     }
                     Note("NVIDIA's streaming speech model on the Neural Engine. Words arrive every 0.56 s and are never revised, so captions start sooner and change less, and it was the most accurate in our tests.")
                 }
+                Toggle("Second listening pass", isOn: $store.settings.secondListening)
+                if store.settings.secondListening {
+                    ModelRow(model: .whisper, store: LocalModelStore.shared)
+                }
+                Note(SecondListening.note)
             }
 
             Section("Listen to") {
@@ -224,6 +229,11 @@ struct GeneralSettings: View {
                         }
                     }
                 Note("Closing this window keeps Universal Translator running, in the Dock and the menu bar; quit it with ⌘Q or from either menu. In menu bar only mode, note that on a Mac with a notch macOS hides menu bar icons that don't fit; open the app again from Spotlight or Finder to bring back Settings.")
+            }
+
+            Section("Diagnostics") {
+                Toggle("Show listening diagnostics", isOn: $store.settings.diagnostics)
+                Note("For finding out why captions miss words. A badge on the captions shows the app's last decision (a speaker finished, speech recognition restarted) and the input level, including when it hears no voice. Those decisions and their clock times, but none of the words, are saved to a Diagnostics file in Documents › Universal Translator, one per session, to compare with what you noticed and when.")
             }
 
             Section("Transcript") {
