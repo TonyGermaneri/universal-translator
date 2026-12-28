@@ -74,6 +74,8 @@ final class CaptionStore {
     /// Seconds the translation is behind the speaker (shown by the lag indicator).
     var lag: Double = 0
     var status: Status = .idle
+    /// Listening diagnostics' badge (`DiagnosticsRecorder`); empty when they're off.
+    var diagnostic = ""
     var isDemo = false
     /// Called when a sentence finishes, or changes after finishing (second-pass revision, corrected original).
     @ObservationIgnored var onFinishedSentenceChange: ((Sentence) -> Void)?

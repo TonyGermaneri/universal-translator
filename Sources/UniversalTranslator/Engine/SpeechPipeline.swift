@@ -25,6 +25,8 @@ final class SpeechPipeline: SpeechEngine {
     private let translation: LiveCaptioning
     /// Two-way captions' pair: each sentence keeps to one language (`TwoWayScript`); nil for one-way captions.
     private var twoWay: TwoWayPair?
+    private let diagnostics: DiagnosticsRecorder?
+    private var lastLevelReport: Double = -1
     private let recognizer: SpeechRecognizer
     private let log = Logger(subsystem: "UniversalTranslator", category: "pipeline")
 
@@ -62,8 +64,9 @@ final class SpeechPipeline: SpeechEngine {
     private var pausedAt: Double?
 
     init(settings: SettingsStore, captions: CaptionStore, translation: LiveCaptioning, recognizer: SpeechRecognizer,
-         microphoneMuted: OSAllocatedUnfairLock<Bool>) {
+         microphoneMuted: OSAllocatedUnfairLock<Bool>, diagnostics: DiagnosticsRecorder? = nil) {
         self.settings = settings
+        self.diagnostics = diagnostics
         self.captions = captions
         self.translation = translation
         self.recognizer = recognizer
@@ -112,6 +115,7 @@ final class SpeechPipeline: SpeechEngine {
         translation.onSentenceFinished = { [weak self] tokens, id in self?.sentenceFinished(tokens, id: id) }
         recognizer.onResult = { [weak self] result in self?.handle(result) }
         recognizer.onError = { [weak self] error in self?.captions.status = .error(error.localizedDescription) }
+        (recognizer as? NemotronRecognizer)?.onRestart = { [weak self] reason in self?.diagnostics?.record(.restarted(reason)) }
 
         status(s.audioSource == .microphone ? "Starting microphone…" : "Starting audio capture…")
         try await startCapture()
@@ -221,6 +225,10 @@ final class SpeechPipeline: SpeechEngine {
         captions.inputLevel = isPaused ? -120 : latest.levelDB
         if latest.isSpeaking { captions.touch() }
         if !isPaused { trackTurn() }
+        if latest.time - lastLevelReport >= 1 {
+            lastLevelReport = latest.time
+            diagnostics?.record(.level(dB: isPaused ? -120 : latest.levelDB, voice: latest.isSpeaking))
+        }
         evaluate()
         // Second-pass revisions can run while paused.
         translation.idle(silence: isPaused ? .infinity : latest.silence)
@@ -254,6 +262,7 @@ final class SpeechPipeline: SpeechEngine {
             DebugLog.write(String(format: "TURN end speech=%.2f at=%.2f (+%.0f ms) p=%@ %@", endOfSpeech, at,
                                   (at - endOfSpeech) * 1000, probability.map { String(format: "%.2f", $0) } ?? "-",
                                   reason.rawValue))
+            diagnostics?.record(.turnEnded(pause: at - endOfSpeech, by: reason == .model ? "end-of-turn model" : "pause limit"))
         case .speechStarted(let at):
             DebugLog.write(String(format: "TURN speech %.2f", at))
         case .pause(let at):
@@ -321,6 +330,8 @@ final class SpeechPipeline: SpeechEngine {
 
     /// The controller finished translating an utterance; drop its words from the transcript.
     private func sentenceFinished(_ tokens: [Token], id: UUID) {
+        diagnostics?.record(.sentence(words: ListeningDiagnostics.wordCount(tokens),
+                                      language: twoWay.map { LanguageNames.name($0.language(TwoWayScript.side(of: tokens.map(\.text)))) }))
         transcript.markCommitted(tokens, utterance: id)
         frontier.consume(tokens.count)
         transcript.trim()
