@@ -129,5 +129,8 @@ extension LocalModel {
             "preprocessor.mlmodelc/weights/weight.bin": "297514e2b211d14b0e53cb97193d679bb89ead98d28e578f3f1d049ddbcc36b3",
             "tokenizer.json": "fb70c8fcb6472cda2bdb799b156a8941e72762344a7c636d3b1275f1d53c4a6b",
         ],
+        "whisper-large-v3-turbo-q5_0": [
+            "ggml-large-v3-turbo-q5_0.bin": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        ],
     ]
 }

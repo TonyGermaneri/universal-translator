@@ -212,9 +212,7 @@ final class NemotronRecognizer: SpeechRecognizer {
             // A turn of its own, logged as one (scripts/evaluate.py scores turns from these lines).
             DebugLog.write("NEMOTRON lang " + Self.turnLanguageJSON(start: turnStart, end: replayFrom, tag: nil,
                                                                     text: pieces[..<cut.count].map(\.text).joined()))
-            emit(RecognizerResult(pieces: pieces[..<cut.count].map { TimedPiece(text: Self.presented($0.text, traditional: traditional),
-                                                                               start: $0.start, end: $0.end) },
-                                  isFinal: true, start: turnStart, end: cut.at))
+            emit(Self.splitOffTurn(pieces, cut: cut, start: turnStart, replayFrom: replayFrom, traditional: traditional))
             let replay = Array(streamAudio[min(streamAudio.count, Int((replayFrom - audioStart) * 16_000))...])
             await manager.reset()
             restarted("language change")
@@ -398,6 +396,17 @@ final class NemotronRecognizer: SpeechRecognizer {
     nonisolated static func replayStart(_ pieces: [TimedPiece], cut: (count: Int, at: Double)) -> Double {
         let lastOld = pieces[..<cut.count].last { $0.start != nil }?.start.map { $0 + 0.3 } ?? cut.at
         return min(cut.at - languageReplay, lastOld)
+    }
+
+    /// The final result for a turn's words before a language change (`languageCut`): from `start` to the new
+    /// language's first word, its own audio ending at `replayFrom`, where the next turn's begins. The second listening
+    /// pass hears no further: given the interpreter's Japanese after an English turn, Whisper wrote it as English ("We're
+    /// going to shut down the guest" for ゲストをシャットダウン, 2026-12-24).
+    nonisolated static func splitOffTurn(_ pieces: [TimedPiece], cut: (count: Int, at: Double), start: Double,
+                                         replayFrom: Double, traditional: Bool) -> RecognizerResult {
+        RecognizerResult(pieces: pieces[..<cut.count].map { TimedPiece(text: presented($0.text, traditional: traditional),
+                                                                     start: $0.start, end: $0.end) },
+                         isFinal: true, start: start, end: cut.at, audioEnd: replayFrom)
     }
 
     /// Two-way: where a turn's words change language for good, and the time of the first word after the change, once

@@ -26,6 +26,10 @@ final class TranslatorController {
     /// Frees the translation models a while after listening stops (see ModelRelease.swift).
     private var idleRelease: IdleRelease!
     private var pressure: MemoryPressureMonitor?
+    #if os(macOS)
+    /// The second listening pass and its Whisper model, kept across engine restarts and freed with the others.
+    let secondListening = SecondListeningPass()
+    #endif
 
     init(settings: SettingsStore, captions: CaptionStore) {
         self.settings = settings
@@ -54,6 +58,9 @@ final class TranslatorController {
             translation.releaseTranslators()
             reverseTranslation.releaseTranslators()
             LocalModelStore.shared.unloadTranslationModels(reason: reason)
+            #if os(macOS)
+            secondListening.release(reason: reason)
+            #endif
         }
     }
 
@@ -68,6 +75,10 @@ final class TranslatorController {
             let reverseSecondPass = reverseTranslation.dropSecondPass()
             LocalModelStore.shared.unloadTranslationModels(except: translation.modelsInUse + reverseTranslation.modelsInUse,
                                                            reason: "pressure", pausedSecondPass: secondPass ?? reverseSecondPass)
+            #if os(macOS)
+            // Like the 7B: listening goes on with the live recognizer's text.
+            secondListening.release(reason: "pressure")
+            #endif
         case .all:
             idleRelease.listeningStarted() // nothing left for the timer to do
             releaseModels(reason: "pressure")
@@ -119,16 +130,19 @@ final class TranslatorController {
         captions.status = .preparing("Preparing translation…")
         try checkRequiredModels()
         let secondPassAllowed = ModelRelease.allowsSecondPass(pressure?.level ?? .normal)
+        let listener = await loadSecondListening(allowed: secondPassAllowed)
+        let listens = listener != nil
         let captioning: LiveCaptioning
         if let pair = settings.settings.twoWayPair {
             // Two-way: a controller per direction, sharing the loaded models.
             let directions = LiveTranslationController.Direction.both(pair, settings: settings.settings)
-            try await translation.configure(secondPassAllowed: secondPassAllowed, direction: directions.forward)
-            try await reverseTranslation.configure(secondPassAllowed: secondPassAllowed, direction: directions.reverse)
+            try await translation.configure(secondPassAllowed: secondPassAllowed, direction: directions.forward, secondListening: listens)
+            try await reverseTranslation.configure(secondPassAllowed: secondPassAllowed, direction: directions.reverse,
+                                                   secondListening: listens)
             captioning = TwoWayRouter(pair: pair, forward: translation, reverse: reverseTranslation)
             DebugLog.write("TWOWAY \(pair.title)")
         } else {
-            try await translation.configure(secondPassAllowed: secondPassAllowed)
+            try await translation.configure(secondPassAllowed: secondPassAllowed, secondListening: listens)
             reverseTranslation.releaseTranslators()
             captioning = translation
         }
@@ -137,10 +151,34 @@ final class TranslatorController {
         DebugLog.write("RECOGNIZER \(recognizer.name)")
         let engine = SpeechPipeline(settings: settings, captions: captions, translation: captioning,
                                     recognizer: recognizer, microphoneMuted: speech.microphoneMuted,
-                                    diagnostics: diagnostics)
+                                    diagnostics: diagnostics, secondListening: listener)
         self.engine = engine
         try await engine.start()
         log.info("Listening")
+    }
+
+    /// The second listening pass, loaded, when it's on and its model is downloaded; nil otherwise (and its model is
+    /// freed). Not loaded while macOS is short of memory, like the 7B. A failed load doesn't stop listening.
+    private func loadSecondListening(allowed: Bool) async -> SecondListener? {
+        #if os(macOS)
+        let s = settings.settings
+        let model = LocalModel.whisper
+        guard SecondListening.isOn(s, downloaded: LocalModelStore.shared.isDownloaded(model), memoryAllowed: allowed) else {
+            secondListening.release(reason: "unused")
+            return nil
+        }
+        captions.status = .preparing("Loading the second listening pass…")
+        do {
+            try await secondListening.load(model)
+            return secondListening
+        } catch {
+            log.error("Second listening pass unavailable: \(error.localizedDescription, privacy: .public)")
+            DebugLog.write("ASR2 unavailable: \(error.localizedDescription)")
+            return nil
+        }
+        #else
+        return nil
+        #endif
     }
 
     private func makeRecognizer() -> SpeechRecognizer {
@@ -276,6 +314,7 @@ final class TranslatorController {
             || old.translation.customInstructions != new.translation.customInstructions
             || old.translation.glossary != new.translation.glossary
             || old.translation.contextSentences != new.translation.contextSentences
+            || old.secondListening != new.secondListening
         guard needsRestart else { return }
         speech.stop()
         updateEngine(debounce: true)

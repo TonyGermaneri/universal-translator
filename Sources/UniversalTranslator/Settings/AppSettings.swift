@@ -500,6 +500,9 @@ struct AppSettings: Codable, Equatable {
     /// Two-way captions (`TwoWayPair`): English speech is translated too, into the other language. Only with English
     /// and a language two-way offers; otherwise captions stay one-way.
     var twoWay = false
+    /// The second listening pass (`SecondListening`): Whisper re-hears each finished sentence in the pauses. Mac only,
+    /// off by default; needs its model downloaded.
+    var secondListening = false
     var includesCroatian: Bool {
         [sourceLocale, targetLanguage].contains { Locale.Language(identifier: $0).languageCode?.identifier == "hr" }
     }

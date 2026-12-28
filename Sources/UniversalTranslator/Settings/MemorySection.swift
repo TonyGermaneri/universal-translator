@@ -33,6 +33,7 @@ struct MemorySection: View {
         switch kind {
         case .app: return .gray
         case .speech: return .blue
+        case .secondListening: return .indigo
         case .live: return .teal
         case .secondPass: return .purple
         }

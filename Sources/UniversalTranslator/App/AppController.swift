@@ -72,6 +72,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         controller.transcript.end()
         controller.speech.stop()
         LocalModelStore.shared.unloadAll()
+        // Whisper too, here and now: its ggml's Metal teardown at exit aborts while a model is loaded (2026-12-24:
+        // every quit with the second listening pass on ended in a crash report).
+        controller.secondListening.closeNow()
         settings.saveNow()
     }
 
